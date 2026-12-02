@@ -645,6 +645,10 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    # Explicit capability contract for monokernel plugins handing outputs via
+    # ``_mono_pre``: (supports_local_heads, supports_dcp_q_replicate).
+    _mono_pre_q_caps: tuple[bool, bool] = (True, False)
+
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
