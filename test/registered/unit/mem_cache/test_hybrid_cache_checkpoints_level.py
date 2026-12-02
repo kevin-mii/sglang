@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_context, get_disagg, mamba_track_grid
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -32,6 +32,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.kits.unified_radix_cache import fixtures
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -308,7 +309,9 @@ class _SpecRequest:
             is_none=lambda: False, is_dflash=lambda: False
         )
         if self.lazy:
-            batch.mamba_lazy_spec_prepare(SPEC_GRID, SPEC_DRAFT)
+            batch.mamba_lazy_spec_prepare(
+                mamba_track_grid(self.cache.page_size), SPEC_DRAFT
+            )
         prepare_mamba_track_for_verify(batch)
         return batch
 
@@ -390,12 +393,24 @@ class _SpecRequest:
             end = match.device_prefix_len - 1
         return states
 
+    def next_turn_cached_len(self):
+        """What a next turn reuses when it extends the prompt but not the output."""
+        return _cached_len(self.cache, self.prompt + [7777] * (2 * SPEC_GRID))
 
-def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
+
+def _run_spec_request(
+    level,
+    strategy,
+    overlap,
+    prompt_len,
+    accept_lens,
+    stop_at,
+    track_interval=SPEC_GRID,
+):
     req = _SpecRequest(level, strategy, overlap, prompt_len)
     with get_context().override_server_args(
         mamba_radix_cache_strategy=strategy,
-        mamba_track_interval=SPEC_GRID,
+        mamba_track_interval=track_interval,
         _mamba_cache_chunk_size=SPEC_PAGE,
         speculative_algorithm="EAGLE",
         speculative_num_draft_tokens=SPEC_DRAFT,
@@ -403,7 +418,13 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
         hybrid_cache_checkpoints_level=level,
     ):
         req.run(accept_lens, stop_at)
-    return req.tree_states()
+    return req
+
+
+def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
+    return _run_spec_request(
+        level, strategy, overlap, prompt_len, accept_lens, stop_at
+    ).tree_states()
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
@@ -459,6 +480,29 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
         states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
         self.assertEqual(states, [(8, 8)])
+
+    def test_level2_next_turn_resumes_at_the_prompt_only_without_decode_tracking(self):
+        """A next turn that replaces the answer (dropped reasoning, replayed
+        transcripts) shares the prompt only. Once a verify crosses the decode
+        grid the single level-2 state sits inside the answer and that turn
+        recomputes the whole prompt; a --mamba-track-interval no sequence
+        reaches leaves the state at the prompt's checkpoint."""
+        beyond_context = 1 << 21
+        for backend in ("python", "rust"):
+            for strategy in ("extra_buffer", "extra_buffer_lazy"):
+                with (
+                    self.subTest(backend=backend, strategy=strategy),
+                    patch.object(fixtures, "TREE_CORE_TEST_BACKEND", backend),
+                ):
+                    crossed = _run_spec_request(2, strategy, True, 11, (4, 4, 1), 0)
+                    self.assertEqual(crossed.tree_states(), [(16, 16)])
+                    self.assertEqual(crossed.next_turn_cached_len(), 0)
+
+                    kept = _run_spec_request(
+                        2, strategy, True, 11, (4, 4, 1), 0, beyond_context
+                    )
+                    self.assertEqual(kept.tree_states(), [(8, 8)])
+                    self.assertEqual(kept.next_turn_cached_len(), 8)
 
 
 if __name__ == "__main__":
