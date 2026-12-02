@@ -3577,6 +3577,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
+        if (
+            getattr(self.draft_model, "candidate_selector", None) is not None
+            and self._tp_sync._tp_group.world_size > 1
+        ):
+            self._tp_sync._tp_group.broadcast(draft_tokens, src=0)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens)
