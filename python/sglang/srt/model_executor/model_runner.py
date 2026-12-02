@@ -1322,6 +1322,39 @@ class ModelRunner:
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
                 m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+            from sglang.srt.utils import is_hip
+
+            if is_hip() and dcp_group.world_size == 8:
+                from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                    k31_dcp_mla_available,
+                    prepare_dcp_q_gather_weights,
+                    prepare_dcp_w_uv_t,
+                )
+
+                if (
+                    k31_dcp_mla_available()
+                    and getattr(m, "q_lora_rank", 0) == 1536
+                    and getattr(m, "kv_lora_rank", 0) == 512
+                    and getattr(m, "qk_nope_head_dim", 0) == 128
+                    and getattr(m, "qk_rope_head_dim", 0) == 64
+                    and getattr(m, "v_head_dim", 0) == 128
+                    and getattr(m, "num_local_heads", 0) == 12
+                    and isinstance(qp.quant_method, UnquantizedLinearMethod)
+                    and m.w_kc_qrep is not None
+                    and m.w_kc_qrep.dtype == torch.bfloat16
+                ):
+                    m._k31_flydsl_packed_q_b, m._k31_flydsl_packed_w_uk96 = (
+                        prepare_dcp_q_gather_weights(
+                            qp.weight.data, m.w_kc_qrep, mode="q"
+                        )
+                    )
+                if (
+                    k31_dcp_mla_available()
+                    and getattr(m, "w_vc_qrep", None) is not None
+                    and tuple(m.w_vc_qrep.shape) == (96, 512, 128)
+                    and m.w_vc_qrep.dtype == torch.bfloat16
+                ):
+                    m._k31_flydsl_w_uv_t = prepare_dcp_w_uv_t(m.w_vc_qrep)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",

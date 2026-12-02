@@ -1173,6 +1173,58 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 self.forward_metadata.conv_states_mask_indices
             ] = mixed_qkv[self.forward_metadata.track_conv_indices]
 
+        # gfx950 FlyDSL fused KDA prefill (conv1d + KDA chunk prefill + gated o_norm):
+        # 1.65x-1.75x faster across 69 layers when no chunk-boundary track snapshot or
+        # state checkpoints are requested.
+        onorm_gate = getattr(layer, "_k3_onorm_gate", None)
+        onorm_weight = getattr(layer, "_k3_onorm_weight", None)
+        if (
+            onorm_gate is not None
+            and onorm_weight is not None
+            and not self.forward_metadata.has_mamba_track_mask
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and self.forward_metadata.num_state_checkpoints == 0
+            and self.forward_metadata.state_checkpoint_cu_starts is None
+        ):
+            from sglang.kernels.ops.rocm_k31_flydsl import k31_flydsl_kda_prefill
+
+            k31_flydsl_out = k31_flydsl_kda_prefill(
+                layer=layer,
+                forward_metadata=self.forward_metadata,
+                mixed_qkv=mixed_qkv,
+                raw_g=a,
+                beta=b,
+                norm_gate=onorm_gate[:logical_num_tokens],
+                norm_weight=onorm_weight,
+                norm_eps=getattr(layer, "_k3_onorm_eps", 1e-5),
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                has_initial_state=forward_batch.extend_prefix_lens > 0,
+                query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            )
+            if k31_flydsl_out is not None:
+                layer._k3_onorm_consumed = True
+                core_attn_out = k31_flydsl_out
+                if logical_num_tokens < physical_num_tokens:
+                    pad = core_attn_out.new_zeros(
+                        (1, physical_num_tokens - logical_num_tokens)
+                        + tuple(core_attn_out.shape[2:])
+                    )
+                    core_attn_out = torch.cat((core_attn_out, pad), dim=1)
+                if (
+                    self.accept_lens_pool is not None
+                    and not forward_batch.forward_mode.is_draft_extend_v2()
+                ):
+                    slots = cache_indices.to(torch.int64)
+                    intermediate_ssm = mamba_cache_params.intermediate_ssm
+                    intermediate_ssm[slots, 0] = ssm_states[slots].to(
+                        intermediate_ssm.dtype
+                    )
+                    self.accept_lens_pool[slots] = 1
+                return core_attn_out
+
         q, k, v = self._convolve_prefill(
             layer, forward_batch, mixed_qkv, conv_states, cache_indices
         )
