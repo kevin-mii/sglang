@@ -3730,10 +3730,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
+        # A corrector rollout draws its picks on every rank from rank-local noise, and
+        # each pick conditions the next slot, so the ranks' blocks diverge like the
+        # selector's; the verify must embed one block on every rank.
         if (
             getattr(self.draft_model, "candidate_selector", None) is not None
-            and self._tp_sync._tp_group.world_size > 1
-        ):
+            or self.corrector is not None
+        ) and self._tp_sync._tp_group.world_size > 1:
             self._tp_sync._tp_group.broadcast(draft_tokens, src=0)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
