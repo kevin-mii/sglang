@@ -222,14 +222,15 @@ class KimiK3MoEHip:
         latent, shared_output = latent_rows[:num_tokens], shared_rows[:num_tokens]
 
         if up_proj_cols is not None:
-            # the shared experts run on a side stream under the routed ones
-            current_stream = torch.cuda.current_stream()
-            side_stream = _hip_moe_side_stream(current_stream.device)
-            side_stream.wait_stream(current_stream)
-            with torch.cuda.stream(side_stream):
-                moe._forward_shared(gate_up, shared_output)
+            # the shared experts run on a side stream under the routed ones in eager
+            # batches, and stay on the capturing stream inside HIP graph capture
+            side_stream = _eager_side_stream()
+            _run_on_side_stream(
+                side_stream, lambda: moe._forward_shared(gate_up, shared_output)
+            )
             moe._forward_routed(hidden_states, router_logits, routed_input, latent)
-            current_stream.wait_stream(side_stream)
+            if side_stream is not None:
+                torch.cuda.current_stream().wait_stream(side_stream)
             return self._column_split_tail(
                 latent, shared_output, prefix_sum, cols=up_proj_cols
             )
