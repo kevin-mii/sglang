@@ -694,7 +694,10 @@ class DeepseekMLARocmForwardMixin:
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         q_replicate_active = (
-            self.is_dcp_q_replicate_phase(forward_batch) and self._dcp_q_replicated()
+            self.is_dcp_q_replicate_phase(forward_batch)
+            and not self.use_deep_gemm_bmm
+            and self.w_kc_qrep is not None
+            and self.q_b_proj_qrep_weight is not None
         )
         q_lora = None
         topk_indices = None
@@ -719,18 +722,63 @@ class DeepseekMLARocmForwardMixin:
                     self.layer_id, prev_topk_indices
                 )
         elif self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            raw_qkv_a = get_attn_tp_context().fetch_qkv_latent()
+            q, latent_cache = raw_qkv_a.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
+            _kv_saved_early = False
+
+            # Fused q_a/kv_a RMSNorm + 656B fp8_ds_mla KV insert (NoPE, all M)
+            if (
+                _is_gfx95_supported
+                and self.rotary_emb is None
+                and self.use_dsa
+                and self.q_a_layernorm.variance_epsilon
+                == self.kv_a_layernorm.variance_epsilon
+                and not (self.alt_stream is not None and get_is_capture_mode())
+                and not (_use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8)
+                and not (_use_aiter_gfx95 and _is_block_scale_fp8(self.q_b_proj))
+            ):
+                pool = get_token_to_kv_pool()
+                if getattr(pool, "dsa_kv_cache_store_fp8", False):
+                    from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                        k31_flydsl_qkv_a_norm_kv_insert,
+                    )
+                    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+                        dcp_local_store_loc,
+                    )
+
+                    slot_loc = forward_batch.out_cache_loc
+                    if self.dcp_size > 1:
+                        slot_loc = dcp_local_store_loc(
+                            forward_batch,
+                            self.layer_id,
+                            slot_loc,
+                            self.dcp_size,
+                            get_parallel().attn_dcp_rank,
+                        )
+                    if isinstance(pool, HiSparseDSATokenToKVPool):
+                        slot_loc = pool.translate_loc_to_hisparse_device(slot_loc)
+                    kv_buf = pool.get_key_buffer(self.attn_mqa.layer_id)
+                    fused_res = k31_flydsl_qkv_a_norm_kv_insert(
+                        raw_qkv_a,
+                        self.q_a_layernorm.weight,
+                        self.kv_a_layernorm.weight,
+                        self.q_a_layernorm.variance_epsilon,
+                        kv_cache=kv_buf,
+                        slot_mapping=slot_loc.contiguous(),
+                    )
+                    if fused_res is not None:
+                        q, k_nope = fused_res
+                        _kv_saved_early = True
+            self._kv_cache_saved_early = _kv_saved_early
 
             # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
+            if _kv_saved_early:
+                pass
+            elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
@@ -838,14 +886,36 @@ class DeepseekMLARocmForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
-                    q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
-                        -1,
-                        self.num_local_heads * self.dcp_size,
-                        self.qk_head_dim,
+                _k31_flydsl_q_fused = None
+                if (
+                    _is_gfx95_supported
+                    and q_replicate_active
+                    and self.dcp_size == 8
+                    and self.rotary_emb is None
+                    and getattr(self, "_k31_flydsl_packed_q_b", None) is not None
+                    and getattr(self, "_k31_flydsl_packed_w_uk96", None) is not None
+                ):
+                    from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                        k31_flydsl_dcp8_q_bproj_wuk_gather,
                     )
-                else:
-                    q = self.q_b_proj_forward(q)
+
+                    _k31_flydsl_q_fused = k31_flydsl_dcp8_q_bproj_wuk_gather(
+                        q,
+                        self._k31_flydsl_packed_q_b,
+                        self._k31_flydsl_packed_w_uk96,
+                        mode="q",
+                        return_bf16=True,
+                        return_q8=False,
+                    )
+                if _k31_flydsl_q_fused is None:
+                    if q_replicate_active:
+                        q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
+                            -1,
+                            self.num_local_heads * self.dcp_size,
+                            self.qk_head_dim,
+                        )
+                    else:
+                        q = self.q_b_proj_forward(q)
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
@@ -860,7 +930,24 @@ class DeepseekMLARocmForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
+                if _k31_flydsl_q_fused is not None:
+                    q_nope_out, q_pe = _k31_flydsl_q_fused
+                    k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+                    return (
+                        q_pe,
+                        k_pe,
+                        q_nope_out,
+                        k_nope,
+                        forward_batch,
+                        zero_allocator,
+                        positions,
+                        topk_indices,
+                        llama_4_scaling,
+                        None,
+                        False,
+                    )
         else:
+            self._kv_cache_saved_early = False
             if q_replicate_active:
                 q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
                     -1,
@@ -876,7 +963,6 @@ class DeepseekMLARocmForwardMixin:
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-
         # The fused kernel wins at decode-sized batches (decode, target verify,
         # draft extend); prefill shapes run faster as the two separate launches.
         # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
@@ -887,12 +973,13 @@ class DeepseekMLARocmForwardMixin:
             and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             and _can_fuse_bmm_rope_cat_and_cache(self)
         )
-
         pack_q8_for_asm = (
             q_replicate_active
+            and not getattr(self, "_kv_cache_saved_early", False)
             and not is_in_tc_piecewise_cuda_graph()
             and self._dcp_asm_mla_eligible(q_nope)
         )
+
         if pre_qn is not None:
             # the plugin's q_nope @ w_kc, already token-major
             q_nope_out = pre_qn
@@ -1159,6 +1246,8 @@ class DeepseekMLARocmForwardMixin:
                     }
                 if self.is_dcp_mla_decode_phase(forward_batch):
                     # set return_lse=True to correct attn_output
+                    kv_saved_early = getattr(self, "_kv_cache_saved_early", False)
+                    self._kv_cache_saved_early = False
                     attn_output, lse = self.attn_mqa_for_dcp_decode(
                         q_nope_out,
                         k_nope,
@@ -1166,8 +1255,8 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        # Prepare wrote the KV with the asm query.
-                        save_kv_cache=not asm_q8,
+                        # Prepare wrote the KV with the asm query or fused DSA path.
+                        save_kv_cache=not (asm_q8 or kv_saved_early),
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1275,13 +1364,43 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
-                        get_parallel().dcp_group,
-                        is_lse_base_on_e=is_lse_base_on_e,
-                        comm_backend=dcp_comm_backend,
-                    ).flatten(1, 2)
+                    attn_bmm_output = None
+                    w_uv_t = getattr(self, "_k31_flydsl_w_uv_t", None)
+                    if _is_gfx95_supported and w_uv_t is not None:
+                        from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                            k31_flydsl_dcp8_lse_combine_vup,
+                        )
+
+                        fused_gate = None
+                        if (
+                            getattr(self, "use_output_gate", False)
+                            and getattr(self, "_gate_hidden_states", None) is not None
+                        ):
+                            if getattr(self, "_front_out", None) is not None:
+                                fused_gate = self._front_out[1]
+                            else:
+                                fused_gate = self._compute_output_gate(
+                                    self._gate_hidden_states
+                                )
+                        combined = k31_flydsl_dcp8_lse_combine_vup(
+                            attn_output,
+                            lse,
+                            w_uv_t,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            gate=fused_gate,
+                        )
+                        if combined is not None:
+                            if fused_gate is not None:
+                                self._gate_hidden_states = None
+                            attn_bmm_output = combined.flatten(1, 2)
+                    if attn_bmm_output is None:
+                        attn_bmm_output = dcp_a2a_lse_reduce(
+                            self._dcp_project_partials(attn_output),
+                            lse.contiguous(),
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            comm_backend=dcp_comm_backend,
+                        ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
                         return output

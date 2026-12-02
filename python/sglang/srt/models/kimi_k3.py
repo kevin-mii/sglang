@@ -2735,17 +2735,32 @@ class KimiK3DeltaAttention(nn.Module):
         beta = beta.unsqueeze(0)
 
         # Fused KDA handoff (attempt-and-verify): offer the output-norm gate
-        # so covered decode and target-verify kernels can fold gated RMSNorm
-        # into the recurrence kernel. If the backend leaves the stash
-        # unconsumed (env off or shape not covered), apply o_norm here as
-        # before.
-        fused_onorm = (self._kda_fused_decode_ready or defer_f_b) and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
+        # so covered decode, target-verify, and ROCm gfx950 prefill kernels can
+        # fold gated RMSNorm into the recurrence kernel. If the backend leaves
+        # the stash unconsumed (env off or shape not covered), apply o_norm here
+        # as before.
+        fused_onorm_prefill = (
+            _is_gfx95
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and self.o_norm.activation == "sigmoid"
+            and self.o_norm.weight is not None
+            and self.o_norm.weight.dtype == torch.bfloat16
         )
+        fused_onorm = (
+            (self._kda_fused_decode_ready or defer_f_b)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ) or fused_onorm_prefill
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
+            if fused_onorm_prefill:
+                self.attn._k3_onorm_weight = self.o_norm.weight
+                self.attn._k3_onorm_eps = float(self.o_norm.eps)
         if defer_f_b:
             self.attn._k3_deferred_f_b = True
 
@@ -2758,6 +2773,8 @@ class KimiK3DeltaAttention(nn.Module):
 
         if fused_onorm:
             self.attn._k3_onorm_gate = None
+            if fused_onorm_prefill:
+                self.attn._k3_onorm_weight = None
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
@@ -4480,6 +4497,25 @@ class KimiK3LinearForCausalLM(nn.Module):
                 rank0_log(
                     f"ROCm decode GEMM table: {usable} of {rows} rows usable, "
                     f"{held / 2**20:.0f} MiB of kernels outside torch."
+                )
+
+            from sglang.kernels.ops.rocm_k31_flydsl import (
+                k31_flydsl_available,
+                warmup_fp4_prefill_score,
+                warmup_kda_prefill,
+                warmup_router_top16,
+                warmup_sparse_mla_decode,
+            )
+
+            if k31_flydsl_available():
+                dev = next(self.parameters()).device
+                w_r = warmup_router_top16(dev)
+                w_m = warmup_sparse_mla_decode(dev)
+                w_p = warmup_fp4_prefill_score(dev)
+                w_k = warmup_kda_prefill(dev)
+                rank0_log(
+                    f"ROCm K3.1 kimi_k3_flydsl warmup: router={w_r}, sparse_mla={w_m}, "
+                    f"fp4_prefill={w_p}, kda_prefill={w_k}"
                 )
 
 

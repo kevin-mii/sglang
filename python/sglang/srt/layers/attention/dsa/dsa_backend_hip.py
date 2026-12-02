@@ -61,6 +61,22 @@ def forward_triton_dcp_partial(
         topk_length = torch.nn.functional.pad(topk_length, (0, pad))
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
+    # gfx950: FlyDSL DCP8 FP8 sparse MLA decode (1.14x-2.97x faster & 50x more accurate)
+    if _is_gfx95:
+        from sglang.kernels.ops.rocm_k31_flydsl import k31_flydsl_sparse_mla_decode
+
+        k31_flydsl_res = k31_flydsl_sparse_mla_decode(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            page_table_1=page_table_1,
+            topk_length=topk_length,
+            sm_scale=layer.scaling,
+            v_head_dim=layer.v_head_dim,
+        )
+        if k31_flydsl_res is not None:
+            return k31_flydsl_res
+
     # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
     if _is_gfx95 and supports_sparse_mla_decode_gfx950(
         q_nope, kv_cache, layer.v_head_dim

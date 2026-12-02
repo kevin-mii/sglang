@@ -274,6 +274,7 @@ class BaseRunner(ABC):
         self._pre_initialize_flashinfer_allreduce_workspace()
         self._pre_initialize_fi_a2a_workspace()
         self._pre_initialize_dcp_push_combine()
+        self._pre_initialize_k31_dcp_mla_flydsl()
         self._pre_initialize_pcie_ipc_workspace()
         self._prepare_capture_state()
 
@@ -393,6 +394,25 @@ class BaseRunner(ABC):
 
         finalize_symm_workspaces()
 
+    def _pre_initialize_k31_dcp_mla_flydsl(self):
+        """Before CG capture: collectively initialize and warm ROCm K3.1 DCP8 MLA FlyDSL kernels."""
+        if not get_parallel().dcp_enabled or get_parallel().dcp_comm_backend != "a2a":
+            return
+
+        from sglang.srt.utils import is_hip
+
+        if is_hip() and get_parallel().attn_dcp_size == 8:
+            from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                warmup_all_k31_dcp_mla_flydsl,
+            )
+
+            dev = torch.device("cuda", torch.cuda.current_device())
+            res = warmup_all_k31_dcp_mla_flydsl(
+                dev,
+                dcp_group=get_parallel().dcp_group,
+                is_lse_base_on_e=True,
+            )
+            logger.info("ROCm K3.1 DCP8 MLA FlyDSL warmup: %s", res)
     def _pre_initialize_pcie_ipc_workspace(self):
         """Build the PCIe-IPC all-reduce workspace before graph capture.
 
