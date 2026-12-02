@@ -7,9 +7,10 @@ from typing import Optional, Tuple
 
 import torch
 
+import sglang.srt.layers.attention.dsa.dsa_fused_front_hip as dsa_fused_front_hip
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
-from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+from sglang.srt.layers.attention.dsa import dsa_indexer_hip, dsa_prologue_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.lora.layers import BaseLayerWithLoRA
@@ -48,6 +49,12 @@ class RocmNoPEPrologue:
         self.fp4_index_k = fp4_index_k
         self.allow_draft_extend_v2 = allow_draft_extend_v2
         self._fp4_front_static_ok: Optional[bool] = None
+        # (key, head gate) of this layer forward's merged front GEMM (dsa_prologue_hip)
+        self.front_key_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # one launch for k_norm + index-K store + query quant + head gate
+        self.fused_index_prep = dsa_prologue_hip.part_enabled("index")
+        # the latent KV rows this layer forward also stores here (dsa_fused_front_hip)
+        self.front_kv: Optional[dsa_fused_front_hip.FrontKv] = None
 
     def merge_k_gate(self, indexer) -> None:
         if not (
@@ -91,9 +98,14 @@ class RocmNoPEPrologue:
         # a monokernel plugin that already ran wk, weights_proj and wq_b hands
         # their outputs in (_mono_pre); Kimi-K3's projection front hands in no q
         pre = indexer.__dict__.get("_mono_pre")
+        front, self.front_key_gate = self.front_key_gate, None
+        front_kv, self.front_kv = self.front_kv, None
         if pre is not None:
             key, gate = pre["k"], pre["w"]
             query = pre["q"] if "q" in pre else indexer.wq_b(q_lora)[0]
+        elif front is not None:
+            key, gate = front
+            query = indexer.wq_b(q_lora)[0]
         else:
             # AITER's fused RMSNorm hands (fp8, scale, bf16); wk and the gate read the bf16
             if isinstance(x, tuple):
@@ -112,6 +124,18 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
+        # Fused index preps, first taker wins (each declines without writing):
+        # 1. #54524 verify front (SGLANG_OPT_K3_DSA_FUSED_FRONT, armed only for FP8
+        #    index-K): index prep + the latent KV store in one launch.
+        # 2. #54477 FP4 front (SGLANG_ROCM_K31_FP4_INDEX_FRONT, on by default).
+        # 3. #53003 index part (SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE, FP8 or FP4).
+        # Then the monokernel's k_norm-fused store, then the separate launches.
+        if front_kv is not None:
+            fused = dsa_fused_front_hip.index_kv_prep(
+                indexer, forward_batch, layer_id, query, gate, key, front_kv
+            )
+            if fused is not None:
+                return fused
         if self._fp4_front_static_ok is None:
             self._fp4_front_static_ok = dsa_indexer_hip.fp4_index_front_static_ok(
                 indexer
@@ -131,6 +155,16 @@ class RocmNoPEPrologue:
                 query=query,
                 gate=gate,
             )
+        mode = forward_batch.forward_mode
+        # decode / verify only, as upstream gates it (not this branch's draft-extend-v2)
+        if self.fused_index_prep and (
+            mode.is_decode_or_idle() or mode.is_target_verify()
+        ):
+            fused = dsa_prologue_hip.index_qk_prep(
+                indexer, forward_batch, layer_id, query, gate, key
+            )
+            if fused is not None:
+                return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

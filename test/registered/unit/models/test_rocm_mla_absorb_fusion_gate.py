@@ -247,6 +247,7 @@ class TestKimiK3OutputGateFusionHip(CustomTestCase):
                 self._gate_hidden_states = None
                 self._gate_computed = None
                 self._gate_pending_stream = None
+                self.front_output_gate = None
                 self._gate_alt_stream = gate_alt_stream
                 self._gate_bs_limit = 64
                 self.o_proj = o_proj

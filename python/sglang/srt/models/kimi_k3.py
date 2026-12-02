@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
+from sglang.srt.layers.attention.dsa import dsa_fused_front_hip, dsa_prologue_hip
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_kimi_full_attention_kv,
 )
@@ -3004,6 +3005,11 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         self._proj_front_sizes: Optional[List[int]] = None
         # (q_a + kv_a output, output gate) of the merged GEMM, during its forward
         self._front_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # gfx950 fused DSA prologue (dsa_prologue_hip, #53003): the merged front GEMM,
+        # set post-load, and the output gate it hands to the gated o_proj this forward.
+        # Never set on a layer whose _proj_front_w (the projection front above) is.
+        self.dsa_front = None
+        self.front_output_gate: Optional[torch.Tensor] = None
 
     def _merge_projection_front_hip(self) -> None:
         """ROCm: make q_a + kv_a, g_proj and the indexer's wk + weights_proj views of
@@ -3065,6 +3071,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ):
         if self._front_out is not None:
             return self._front_out[0]
+        if self.dsa_front is not None and dsa_prologue_hip.front_applies(
+            self, hidden_states, forward_batch
+        ):
+            return dsa_prologue_hip.run_front(self, hidden_states)
         return super().prepare_qkv_latent(hidden_states, forward_batch)
 
     @staticmethod
@@ -3109,6 +3119,12 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return computed
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
+        if self.front_output_gate is not None:
+            gate, self.front_output_gate = self.front_output_gate, None
+            # join the gate branch forked before the merged GEMM ran
+            if alt is not None:
+                torch.cuda.current_stream().wait_stream(alt)
+            return gate
         # A monokernel plugin's projection front hands g_proj(x) in through "_mono_pre"
         # (the plugin pins that handoff name in this file).
         if _is_gfx95 and self.__dict__.get("_mono_pre") is not None:
@@ -3139,6 +3155,17 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 self._fork_output_gate(hidden_states)
         if front:
             self._run_projection_front(hidden_states)
+        # #54524's fused verify front: armed here, not in forward_absorb_rocm_prepare,
+        # whose "_mono_pre" branch keeps the source shape the monokernel plugin checks.
+        front_kv = (
+            dsa_fused_front_hip.arm_front_from_mono_pre(self, forward_batch)
+            if _is_gfx95
+            else None
+        )
+        if not front and front_kv is None and self.dsa_front is None:
+            return super().forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
         try:
             return super().forward(
                 positions, hidden_states, forward_batch, zero_allocator, **kwargs
@@ -3147,6 +3174,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             if front:
                 self._front_out = None
                 del self.indexer._mono_pre
+            if front_kv is not None:
+                dsa_fused_front_hip.disarm_front(self, front_kv)
+            if self.dsa_front is not None:
+                dsa_prologue_hip.clear_front(self)
 
     def forward_pre_o_proj(
         self,
@@ -4460,6 +4491,14 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
                 if _is_gfx95:
                     layer.self_attn._merge_projection_front_hip()
+                # Two merged front GEMMs re-point the same four weights; one per layer.
+                # SGLANG_ENABLE_ROCM_K3_MLA_PROJ_FRONT (#51249), when set and taken by
+                # the layer, wins over #53003's "gemm" part
+                # (SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE), which runs otherwise.
+                if layer.self_attn._proj_front_w is None:
+                    layer.self_attn.dsa_front = dsa_prologue_hip.merge_front_weights(
+                        layer.self_attn
+                    )
 
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(

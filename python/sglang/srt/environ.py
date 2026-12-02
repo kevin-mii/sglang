@@ -1168,6 +1168,18 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
+    # Kimi-K3.1 gfx950 DSA decode/verify prologue fusion (vLLM #67847): one BF16 GEMM for
+    # [fused_qkv_a | wk | weights_proj | g_proj], one launch for the index key LayerNorm +
+    # index-K store + query quant + head gate, one launch for the fp8_ds_mla KV store
+    SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE = EnvBool(False)
+    # Which parts the switch above turns on: any of "gemm", "index", "kv" (comma list)
+    # On this branch: "gemm" is skipped on a layer that took
+    # SGLANG_ENABLE_ROCM_K3_MLA_PROJ_FRONT's merged GEMM, and "index" runs after the
+    # FP4 front (SGLANG_ROCM_K31_FP4_INDEX_FRONT) declines.
+    SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS = EnvStr("gemm,index,kv")
+    # gfx950 Kimi-K3.1 DSA verify, monokernel front, no DCP (after TokenSpeed #3755):
+    # index-K norm/store + index query quant/gate + fp8_ds_mla KV store in one launch
+    SGLANG_OPT_K3_DSA_FUSED_FRONT = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # CSV of exact-shape decode GEMM kernels for gfx950 under AITER (empty: none);

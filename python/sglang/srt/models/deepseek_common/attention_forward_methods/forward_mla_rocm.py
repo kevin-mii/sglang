@@ -20,6 +20,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -1175,6 +1176,9 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
     ):
         save_kv_cache = True
+        # the fused DSA front (armed by the layer's forward for a monokernel verify)
+        # already stored this layer's latent KV
+        front_kv_stored = dsa_fused_front_hip.front_kv_stored(self)
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1284,6 +1288,7 @@ class DeepseekMLARocmForwardMixin:
                         k_nope,
                         k_nope,
                         forward_batch,
+                        save_kv_cache=not front_kv_stored,
                         q_rope=q_pe,
                         k_rope=k_pe,
                         **extra_args,
