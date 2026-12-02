@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, Optional
 
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+
+
+logger = logging.getLogger(__name__)
 
 
 def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) -> None:
@@ -149,6 +153,13 @@ class MlaDcpWindowVerify:
                 "DCP Triton extend applies a sliding window only to causal MLA "
                 "target-verify forwards"
             )
+        swa_verify = self.backend.draft_swa_verify
+        if swa_verify is not None:
+            partials = swa_verify.forward_window_partial(
+                q, layer, forward_batch, self.draft_kv_ring
+            )
+            if partials is not None:
+                return partials
         indices, _ = self.window_sparse_indices(layer, forward_batch)
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         out, lse = triton_sparse_mla_fwd(
@@ -165,3 +176,162 @@ class MlaDcpWindowVerify:
         # The kernel's LSE is natural log and the merge of Triton partials is base 2
         # (is_mla_dcp_lse_base_on_e); -inf rows (no owned key) stay -inf.
         return out.squeeze(0).flatten(1), lse * math.log2(math.e)
+
+
+class DraftSwaVerify:
+    """A DFLASH draft's verify block on the split-KV sliding-window kernels of
+    ``dflash_draft_swa_verify`` (SGLANG_ROCM_ENABLE_DFLASH_DRAFT_SWA_VERIFY).
+
+    Each entry returns a falsy value for a block the kernels cannot serve, which
+    then stays on the stock path; the reason is logged once.
+    """
+
+    def __init__(self, backend: TritonAttnBackend):
+        self.backend = backend
+        # 0 / unset: the kernel module's own launch plan
+        self.n_splits = envs.SGLANG_ROCM_DFLASH_DRAFT_SWA_VERIFY_SPLITS.get() or None
+        self.tile_heads = (
+            envs.SGLANG_ROCM_DFLASH_DRAFT_SWA_VERIFY_TILE_HEADS.get() or None
+        )
+        self._logged_reasons = set()
+
+    def _falls_back(self, path: str, reason: str) -> None:
+        if (path, reason) not in self._logged_reasons:
+            self._logged_reasons.add((path, reason))
+            logger.info(
+                "DFLASH draft SWA verify kernel skipped (%s): %s; using the stock "
+                "Triton path",
+                path,
+                reason,
+            )
+
+    def forward_rail(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        o: torch.Tensor,
+        layer: RadixAttention,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        sliding_window_size: int,
+        *,
+        causal: bool,
+        sinks,
+        logits_soft_cap,
+        score_mod,
+        aux_tensors,
+        unit_scales: bool,
+    ) -> bool:
+        """Without DCP: the block over its prefix (window) rail. True if ``o`` was
+        written."""
+        from sglang.kernels.ops.attention import dflash_draft_swa_verify as dsv
+
+        backend = self.backend
+        metadata = backend.forward_metadata
+        if aux_tensors is not None or metadata.custom_mask is not None:
+            self._falls_back("rail", "aux tensors / custom mask")
+            return False
+        if not unit_scales:
+            self._falls_back("rail", "scaled KV cache")
+            return False
+        q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+        v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+        o3 = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+        kv = backend.kv_layers.read(layer.layer_id)
+        k_buf, v_buf = kv.key(), kv.value()
+        gate = dict(
+            causal=causal,
+            sinks=sinks,
+            logit_cap=logits_soft_cap,
+            xai_temperature_len=layer.xai_temperature_len,
+            score_mod=score_mod,
+        )
+        rail = (
+            q3,
+            k3,
+            v3,
+            o3,
+            k_buf,
+            v_buf,
+            metadata.qo_indptr,
+            kv_indptr,
+            kv_indices,
+            metadata.max_extend_len,
+            layer.scaling,
+            sliding_window_size,
+        )
+        # upstream's GQA-packed kernel where it compiles (BF16 cache, a
+        # power-of-two 16..128-row tile and head dim)
+        if dsv.can_handle(
+            q3, k3, v3, k_buf, v_buf, metadata.qo_indptr, metadata.max_extend_len,
+            **gate,
+        ):  # fmt: skip
+            dsv.draft_swa_verify_fwd(*rail)
+            return True
+        reason = dsv.packed_unsupported_reason(
+            q3, k3, v3, k_buf, v_buf, metadata.qo_indptr, metadata.max_extend_len,
+            sliding_window_size=sliding_window_size, tile_heads=self.tile_heads,
+            **gate,
+        )  # fmt: skip
+        if reason is not None:
+            self._falls_back("rail", reason)
+            return False
+        dsv.draft_swa_packed_fwd(
+            *rail, n_splits=self.n_splits, tile_heads=self.tile_heads
+        )
+        return True
+
+    def forward_window_partial(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        ring: Optional[DFlashDraftKVRing],
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Under DCP: MlaDcpWindowVerify.forward's rank-local (out, base-2 lse),
+        with the window rows addressed in the kernel (no index list)."""
+        from sglang.kernels.ops.attention import dflash_draft_swa_verify as dsv
+
+        backend = self.backend
+        q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        k_buf = backend.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        v_buf = k_buf[..., : layer.v_head_dim]
+        num_reqs = forward_batch.req_pool_indices.shape[0]
+        rows_per_req = q3.shape[0] // max(num_reqs, 1)
+        if num_reqs == 0 or rows_per_req * num_reqs != q3.shape[0]:
+            reason = "ragged block lengths"
+        else:
+            reason = dsv.window_partial_unsupported_reason(
+                q3,
+                k_buf,
+                v_buf,
+                rows_per_req,
+                layer.sliding_window_size,
+                dcp_size=backend.dcp_size,
+                tile_heads=self.tile_heads,
+            )
+        if reason is not None:
+            self._falls_back("dcp window", reason)
+            return None
+        out, lse = dsv.draft_swa_window_partial_fwd(
+            q3,
+            k_buf,
+            v_buf,
+            forward_batch.positions,
+            forward_batch.req_pool_indices,
+            rows_per_req=rows_per_req,
+            window=layer.sliding_window_size,
+            sm_scale=layer.scaling,
+            dcp_size=backend.dcp_size,
+            dcp_rank=backend.dcp_rank,
+            req_to_token=backend.req_to_token,
+            page_size=backend.page_size,
+            v2p=None if ring else backend.runner_ids.full_v2p_table,
+            ring_rows_per_req=ring.rows_per_req if ring else 0,
+            min_pos=ring.min_pos if ring else None,
+            n_splits=self.n_splits,
+            tile_heads=self.tile_heads,
+        )
+        return out.flatten(1), lse

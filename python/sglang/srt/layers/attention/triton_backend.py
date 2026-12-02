@@ -80,7 +80,10 @@ if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
+    from sglang.srt.layers.attention.triton_draft_hip import (
+        DraftSwaVerify,
+        MlaDcpWindowVerify,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -207,6 +210,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # Set for a ROCm DFLASH draft under SGLANG_ROCM_ENABLE_DFLASH_DRAFT_SWA_VERIFY.
+    draft_swa_verify: Optional[DraftSwaVerify] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -307,9 +312,11 @@ class TritonAttnBackend(AttentionBackend):
             self.use_verify_splitkv,
         )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
-        # SWA verify kernel + one-launch verify metadata.
+        # SWA verify kernel + one-launch verify metadata; an A/B switch, off by
+        # default.
         self._use_dflash_draft_verify = (
             _is_hip
+            and envs.SGLANG_ROCM_ENABLE_DFLASH_DRAFT_SWA_VERIFY.get()
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash()
         )
@@ -332,6 +339,10 @@ class TritonAttnBackend(AttentionBackend):
             from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
             init_draft_backend(self, model_runner)
+        if self._use_dflash_draft_verify:
+            from sglang.srt.layers.attention.triton_draft_hip import DraftSwaVerify
+
+            self.draft_swa_verify = DraftSwaVerify(self)
         self.num_head = (
             model_runner.model_config.get_max_num_attention_heads()
             // get_parallel().attn_tp_size
@@ -2114,54 +2125,29 @@ class TritonAttnBackend(AttentionBackend):
             v_descale = 1.0
 
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
-        # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
+        # sliding-window kernels; they read the strided q/k/v directly.
         if (
-            self._use_dflash_draft_verify
-            and k is not None
-            and v is not None
-            and score_mod is None
-            and aux_tensors is None
-            and k_descale == 1.0
-            and v_descale == 1.0
-            and self.forward_metadata.custom_mask is None
+            self.draft_swa_verify is not None
+            and not return_lse
             and forward_batch.forward_mode.is_target_verify()
-        ):
-            from sglang.kernels.ops.attention import dflash_draft_swa_verify as _dsv
-
-            q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-            k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
-            v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
-            if _dsv.can_handle(
-                q3,
-                k3,
-                v3,
-                k_buf,
-                v_buf,
-                self.forward_metadata.qo_indptr,
-                self.forward_metadata.max_extend_len,
+            and self.draft_swa_verify.forward_rail(
+                q,
+                k,
+                v,
+                o,
+                layer,
+                kv_indptr,
+                kv_indices,
+                sliding_window_size,
                 causal=causal,
                 sinks=sinks,
-                logit_cap=logits_soft_cap,
-                xai_temperature_len=layer.xai_temperature_len,
+                logits_soft_cap=logits_soft_cap,
                 score_mod=score_mod,
-            ):
-                _dsv.draft_swa_verify_fwd(
-                    q3,
-                    k3,
-                    v3,
-                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                    k_buf,
-                    v_buf,
-                    self.forward_metadata.qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    self.forward_metadata.max_extend_len,
-                    layer.scaling,
-                    sliding_window_size,
-                )
-                return o
+                aux_tensors=aux_tensors,
+                unit_scales=k_descale == 1.0 and v_descale == 1.0,
+            )
+        ):
+            return o
 
         if (
             self.use_verify_gfx115

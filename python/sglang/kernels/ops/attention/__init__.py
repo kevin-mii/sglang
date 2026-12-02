@@ -296,6 +296,18 @@ for _mod, _fn, _backend, _device in [
         CapabilityRequirement.HIP,
     ),
     (
+        "dflash_draft_swa_verify",
+        "draft_swa_packed_fwd",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
+    (
+        "dflash_draft_swa_verify",
+        "draft_swa_window_partial_fwd",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
+    (
         "dflash_draft_verify_metadata",
         "fill_draft_verify_metadata",
         KernelBackend.TRITON,

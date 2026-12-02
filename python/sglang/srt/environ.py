@@ -743,6 +743,15 @@ class Envs:
     # SWA pool) instead of its full-attention slots. Needs draft window <= the
     # target's sliding window; ignored (with the reason logged) where it does not apply.
     SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV = EnvBool(True)
+    # A/B: run a ROCm DFLASH draft's verify block on the split-KV sliding-window
+    # kernels of kernels/ops/attention/dflash_draft_swa_verify.py (and its one-launch
+    # verify metadata) instead of the stock Triton verify / DCP window paths. A shape
+    # they cannot serve stays on the stock path, with the reason logged once.
+    SGLANG_ROCM_ENABLE_DFLASH_DRAFT_SWA_VERIFY = EnvBool(False)
+    # Tuning overrides of that kernel's launch plan, 0 = automatic: window splits
+    # a launch (1 = one direct launch, no merge) and heads a tile (a power of two).
+    SGLANG_ROCM_DFLASH_DRAFT_SWA_VERIFY_SPLITS = EnvInt(0)
+    SGLANG_ROCM_DFLASH_DRAFT_SWA_VERIFY_TILE_HEADS = EnvInt(0)
 
     # ===================================================================
     # Scheduler token budgeting and admission
