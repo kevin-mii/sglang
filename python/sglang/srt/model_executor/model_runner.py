@@ -280,6 +280,7 @@ from sglang.srt.state_capturer.routed_experts import (
 )
 from sglang.srt.utils import (
     get_available_gpu_memory,
+    is_hip,
     is_npu,
     set_cuda_arch,
     slow_rank_detector,
@@ -1442,7 +1443,11 @@ class ModelRunner:
         cover; a first load during a PP prefill can hang in cuLibraryLoadData."""
         max_m = envs.SGLANG_WARMUP_BF16_GEMM_MAX_M.get()
         if max_m is None:
-            max_m = 16384 if is_kimi_k31(self.model_config.hf_config) else 0
+            max_m = (
+                16384
+                if (not is_hip() and is_kimi_k31(self.model_config.hf_config))
+                else 0
+            )
         if max_m <= 0 or self.device != "cuda":
             return
         from sglang.srt.layers.quantization.unquant import warmup_bf16_gemms
