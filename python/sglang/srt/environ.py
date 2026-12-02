@@ -1296,6 +1296,13 @@ class Envs:
     # indexer's wk + weights_proj from MIN_TOKENS rows up (measured faster at 360-800)
     SGLANG_ENABLE_ROCM_K3_MLA_PROJ_FRONT = EnvBool(False)
     SGLANG_ROCM_K3_MLA_PROJ_FRONT_MIN_TOKENS = EnvInt(360)
+    # A/B switches for sgl-project/sglang#54477's fused launches on gfx950 (both on,
+    # as upstream runs them). 0 restores the separate launches.
+    # FP4 indexer decode / verify front: k_norm + FP4 index-K store + query/gate pack.
+    # Read once per layer (cached with the indexer's static eligibility).
+    SGLANG_ROCM_K31_FP4_INDEX_FRONT = EnvBool(True)
+    # Monokernel decode-sized MLA v absorb with the K3 output gate folded in.
+    SGLANG_ROCM_K31_MLA_VABSORB_GATE = EnvBool(True)
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
     # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
