@@ -145,6 +145,22 @@ class DSATopKBackend(Enum):
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]
         ):
+            from sglang.srt.utils import is_hip
+
+            if is_hip() and topk == 2048:
+                from sglang.kernels.ops.rocm_k31_dcp_mla_flydsl import (
+                    k31_flydsl_fp4_prefill_topk,
+                )
+
+                k31_flydsl_out = k31_flydsl_fp4_prefill_topk(
+                    logits,
+                    lengths,
+                    topk,
+                    row_starts=row_starts,
+                    topk_indices_offset=topk_indices_offset,
+                )
+                if k31_flydsl_out is not None:
+                    return k31_flydsl_out
             return _topk_transform_v2_ragged(
                 logits, lengths, topk, topk_indices_offset, row_starts
             )

@@ -343,6 +343,14 @@ def fp4_ragged_mqa_logits(
     ks/ke these rows slice, keeps their schedules for the batch's other layers.
     ks_cpu: ks on the host, read back when None."""
     rows = query.shape[0]
+    if rows > 0:
+        from sglang.kernels.ops.rocm_k31_flydsl import k31_flydsl_fp4_prefill_score
+
+        k31_flydsl_logits = k31_flydsl_fp4_prefill_score(
+            query, weights, weight_scale, keys, ks, ke
+        )
+        if k31_flydsl_logits is not None:
+            return k31_flydsl_logits
     logits = torch.empty(
         (rows, keys.num_keys), dtype=torch.float32, device=keys.payload.device
     )
