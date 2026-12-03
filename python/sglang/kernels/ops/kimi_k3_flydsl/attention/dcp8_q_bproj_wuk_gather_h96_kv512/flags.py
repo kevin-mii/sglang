@@ -34,17 +34,26 @@ FREE_OFF = 0
 READY_OFF = 4096
 WORDS = 4096
 DATA_OFF = READY_OFF + 8 * WORDS * 4
-Q_AREA = 256 * 96 * 192 * 2  # bytes of one gathered-q buffer (rows <= 256); the q variant keeps two, by epoch parity
+Q_AREA = (
+    256 * 96 * 192 * 2
+)  # bytes of one gathered-q buffer (rows <= 256); the q variant keeps two, by epoch parity
 
 
 def _gptr(addr):
-    return fx.inttoptr(fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4), fx.Int64(addr))
+    return fx.inttoptr(
+        fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4),
+        fx.Int64(addr),
+    )
 
 
 def flag_store(addr, v):
     """A system-scope write-through store (``global_store sc0 sc1``)."""
     _llvm.StoreOp(
-        fx.Int32(v).ir_value(), _gptr(addr).llvm_ptr, alignment=4, ordering=_llvm.AtomicOrdering.monotonic, syncscope=""
+        fx.Int32(v).ir_value(),
+        _gptr(addr).llvm_ptr,
+        alignment=4,
+        ordering=_llvm.AtomicOrdering.monotonic,
+        syncscope="",
     )
 
 
@@ -66,7 +75,11 @@ def flag_read(addr):
     """A system-scope load (``global_load sc0 sc1``): a spin on it is never hoisted."""
     return fx.Int32(
         _llvm.LoadOp(
-            T.i32, _gptr(addr).llvm_ptr, alignment=4, ordering=_llvm.AtomicOrdering.monotonic, syncscope=""
+            T.i32,
+            _gptr(addr).llvm_ptr,
+            alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
         ).result
     )
 

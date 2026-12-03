@@ -20,7 +20,9 @@ import torch
 TOPK = 2048
 
 
-def reference_topk(logits: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, k: int = TOPK) -> torch.Tensor:
+def reference_topk(
+    logits: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, k: int = TOPK
+) -> torch.Tensor:
     rows = logits.shape[0]
     out = torch.full((rows, k), -1, dtype=torch.int32, device=logits.device)
     ks_l, ke_l = ks.tolist(), ke.tolist()

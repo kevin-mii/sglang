@@ -31,7 +31,10 @@ def dequant_records(rec: torch.Tensor):
     """``rec [n, 656]`` uint8 -> (latent f32 [n, 512], rope f32 [n, 64])."""
     n = rec.shape[0]
     scale = rec[:, L : L + 16].contiguous().view(torch.float32)  # [n, 4]
-    latent = rec[:, :L].contiguous().view(torch.float8_e4m3fn).float().view(n, 4, BLOCK) * scale[:, :, None]
+    latent = (
+        rec[:, :L].contiguous().view(torch.float8_e4m3fn).float().view(n, 4, BLOCK)
+        * scale[:, :, None]
+    )
     rope = rec[:, L + 16 :].contiguous().view(torch.bfloat16).float()
     return latent.view(n, L), rope
 
@@ -56,17 +59,27 @@ def reference(q, kv_rows, indptr, slots, sm_scale):
 def check_close(out, lse, ref_out, ref_lse):
     """Assert the tolerance of the module docstring (empty rows: out 0, lse -inf exactly)."""
     o, ro = out.float(), ref_out.float()
-    empty = torch.isinf(ref_lse[:, 0]) if ref_lse.numel() else torch.zeros(0, dtype=torch.bool)
-    assert torch.equal(torch.isinf(lse[:, 0]) & (lse[:, 0] < 0), empty), "empty rows differ"
+    empty = (
+        torch.isinf(ref_lse[:, 0])
+        if ref_lse.numel()
+        else torch.zeros(0, dtype=torch.bool)
+    )
+    assert torch.equal(torch.isinf(lse[:, 0]) & (lse[:, 0] < 0), empty), (
+        "empty rows differ"
+    )
     live = ~empty
-    assert not o[empty].abs().max().item() if empty.any() else True, "empty row has output"
+    assert not o[empty].abs().max().item() if empty.any() else True, (
+        "empty row has output"
+    )
     if live.any():
         o, ro = o[live], ro[live]
         cos = torch.nn.functional.cosine_similarity(o, ro, dim=-1)
         assert cos.min().item() > 0.9999, f"cosine {cos.min().item()}"
         bound = ro.abs().amax(dim=(1, 2), keepdim=True) * 2**-6
         err = (o - ro).abs()
-        assert (err <= bound).all(), f"max abs error {err.max().item()} vs {bound.min().item()}"
+        assert (err <= bound).all(), (
+            f"max abs error {err.max().item()} vs {bound.min().item()}"
+        )
         assert (lse[live] - ref_lse[live]).abs().max().item() <= 1e-2, "lse"
 
 
@@ -94,6 +107,8 @@ def quantize_q(q: torch.Tensor) -> torch.Tensor:
     out = torch.zeros(rows, heads, Q_RECORD_BYTES, dtype=torch.uint8, device=q.device)
     out[..., Q_HI:Q_LO] = hi.view(torch.uint8).view(rows, heads, L)
     out[..., Q_LO:Q_ROPE] = lo.view(torch.uint8).view(rows, heads, L)
-    out[..., Q_ROPE:Q_SCALE] = q[..., L:].contiguous().view(torch.uint8).view(rows, heads, 2 * R)
+    out[..., Q_ROPE:Q_SCALE] = (
+        q[..., L:].contiguous().view(torch.uint8).view(rows, heads, 2 * R)
+    )
     out[..., Q_SCALE : Q_SCALE + 4] = s.to(torch.uint8)
     return out

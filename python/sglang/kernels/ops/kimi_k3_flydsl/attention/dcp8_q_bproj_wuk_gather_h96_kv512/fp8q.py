@@ -48,9 +48,15 @@ def e8m0_for(amax):
 def pack_fp8x4(vals):
     """4 f32 -> one i32 of e4m3 (byte i = vals[i])."""
     w = rocdl.cvt_pk_fp8_f32(
-        T.i32, fx.Float32(vals[0]).ir_value(), fx.Float32(vals[1]).ir_value(), llvm.mlir_poison(T.i32), False
+        T.i32,
+        fx.Float32(vals[0]).ir_value(),
+        fx.Float32(vals[1]).ir_value(),
+        llvm.mlir_poison(T.i32),
+        False,
     )
-    w = rocdl.cvt_pk_fp8_f32(T.i32, fx.Float32(vals[2]).ir_value(), fx.Float32(vals[3]).ir_value(), w, True)
+    w = rocdl.cvt_pk_fp8_f32(
+        T.i32, fx.Float32(vals[2]).ir_value(), fx.Float32(vals[3]).ir_value(), w, True
+    )
     return fx.Int32(w)
 
 
@@ -75,7 +81,9 @@ def quant(vals, inv):
 def bf16_pair(word):
     """A dword of two bf16 -> two f32 (low half first), exact."""
     w = fx.Int32(word)
-    return fx.Float32((w << 16).bitcast(fx.Float32)), fx.Float32((w & fx.Int32(-65536)).bitcast(fx.Float32))
+    return fx.Float32((w << 16).bitcast(fx.Float32)), fx.Float32(
+        (w & fx.Int32(-65536)).bitcast(fx.Float32)
+    )
 
 
 def abs_max_bits(words):
@@ -91,4 +99,6 @@ def abs_max_bits(words):
 def store_byte(val, rsrc, byte_off):
     v = std_arith.TruncIOp(ir.IntegerType.get_signless(8), fx.arith.unwrap(val)).result
     off = fx.arith.unwrap(fx.Int32(byte_off))
-    rocdl_d.RawPtrBufferStoreOp(v, rsrc, off, fx.arith.constant(0), aux=ir.IntegerAttr.get(T.i32, 0))
+    rocdl_d.RawPtrBufferStoreOp(
+        v, rsrc, off, fx.arith.constant(0), aux=ir.IntegerAttr.get(T.i32, 0)
+    )

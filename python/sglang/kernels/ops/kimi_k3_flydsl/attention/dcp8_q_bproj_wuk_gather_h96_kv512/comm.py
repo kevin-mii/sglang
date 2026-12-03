@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.kimi_k3_flydsl.common import hip_runtime as ops
 from sglang.kernels.ops.kimi_k3_flydsl.common.tensor_shim import _run_compiled
+
 from . import kernel_q_push as KP
 from . import kernel_qb as KQ
 from . import kernel_wuk as KW
@@ -23,7 +24,12 @@ GATHER_BYTES = {"latent": MAX_ROWS * 96 * KW.OW * 2, "q": 2 * MAX_ROWS * 96 * KW
 
 class _DevicePointer:
     def __init__(self, ptr: int, nbytes: int):
-        self.__cuda_array_interface__ = {"shape": (nbytes,), "typestr": "|u1", "data": (ptr, False), "version": 3}
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
 
 
 def exchange(obj, rank: int, group) -> list:
@@ -62,14 +68,21 @@ class QueryGatherComm:
 
     def __init__(self, rank, group, device, mode):
         assert mode in GATHER_BYTES and dist.get_world_size(group) == WORLD
-        self.rank, self.group, self.mode, self.device = rank, group, mode, torch.device(device)
+        self.rank, self.group, self.mode, self.device = (
+            rank,
+            group,
+            mode,
+            torch.device(device),
+        )
         nbytes = DATA_OFF + GATHER_BYTES[mode]
         ptr, handle = ops.allocate_shared_buffer_and_handle(nbytes)
         every = exchange(handle, rank, group)
-        self.bufs = [ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(WORLD)]
-        self.data = torch.as_tensor(_DevicePointer(ptr + DATA_OFF, nbytes - DATA_OFF), device=self.device).view(
-            torch.bfloat16
-        )
+        self.bufs = [
+            ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(WORLD)
+        ]
+        self.data = torch.as_tensor(
+            _DevicePointer(ptr + DATA_OFF, nbytes - DATA_OFF), device=self.device
+        ).view(torch.bfloat16)
         self.state = torch.zeros(4, dtype=torch.int32, device=self.device)
         self._dbg = self._scratch = None
         if mode == "latent":
@@ -88,7 +101,9 @@ class QueryGatherComm:
     def scratch(self):
         """The latent mode's q_b output."""
         if self._scratch is None:
-            self._scratch = torch.empty((MAX_ROWS, HEADS * KW.QW), dtype=torch.bfloat16, device=self.device)
+            self._scratch = torch.empty(
+                (MAX_ROWS, HEADS * KW.QW), dtype=torch.bfloat16, device=self.device
+            )
         return self._scratch
 
     def _latent(self, q_a, w_qb, w_uk, cfg):
@@ -96,7 +111,13 @@ class QueryGatherComm:
         (mt1, nt1, nw1), (mt2, ns2) = cfg
         stream = torch.cuda.current_stream()
         _run_compiled(
-            qb_kernel(mt1, nt1, nw1), q_a.data_ptr(), q_a.stride(0), w_qb.data_ptr(), self.scratch.data_ptr(), m, stream
+            qb_kernel(mt1, nt1, nw1),
+            q_a.data_ptr(),
+            q_a.stride(0),
+            w_qb.data_ptr(),
+            self.scratch.data_ptr(),
+            m,
+            stream,
         )
         g2 = KW.grid_wuk(m, HEADS, mt2, ns2)
         assert g2 <= 4096
@@ -141,6 +162,8 @@ class QueryGatherComm:
         hip.hipFree.argtypes = [ctypes.c_void_p]
         hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
         for r, p in enumerate(self.bufs):
-            rc = (hip.hipFree if r == self.rank else hip.hipIpcCloseMemHandle)(ctypes.c_void_p(p))
+            rc = (hip.hipFree if r == self.rank else hip.hipIpcCloseMemHandle)(
+                ctypes.c_void_p(p)
+            )
             assert rc == 0, rc
         self.bufs = []

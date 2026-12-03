@@ -171,7 +171,9 @@ def _compile_only():
     from flydsl.compiler.jit_function import CompiledFunction
 
     prev = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1"  # FlyDSL reads it at every @flyc.jit call (flydsl.utils.env)
+    os.environ["COMPILE_ONLY"] = (
+        "1"  # FlyDSL reads it at every @flyc.jit call (flydsl.utils.env)
+    )
     # A CompiledFunction (what flyc.compile returned to an earlier real call, ``_run_compiled``'s ``exe._cf``) does
     # not read it: in a warm-up it would launch on buffers whose producer was only compiled (M3.1-Flash TP4 SP
     # prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16 mode loaded at 97-128 rows on
@@ -212,8 +214,13 @@ def _warm(spec: Entry, key, args, kwargs) -> None:
         try:
             with _compile_only(), torch.no_grad():
                 workers = _max_workers()
-                if workers > 1 and os.environ.get("FLYDSL_RUNTIME_ENABLE_CACHE", "1") != "0":
-                    stats = _compile_in_workers(spec, key[1], sizes, args, kwargs, workers, load)
+                if (
+                    workers > 1
+                    and os.environ.get("FLYDSL_RUNTIME_ENABLE_CACHE", "1") != "0"
+                ):
+                    stats = _compile_in_workers(
+                        spec, key[1], sizes, args, kwargs, workers, load
+                    )
                 if not stats.get("complete"):  # compiles here what the workers did not
                     t1 = time.perf_counter()
                     for n in sizes:
@@ -245,7 +252,9 @@ def _spec(a):
 
 
 def _build(s):
-    if s[0] == "tensor":  # a CPU tensor is a compile placeholder: same cache key, nothing launches
+    if (
+        s[0] == "tensor"
+    ):  # a CPU tensor is a compile placeholder: same cache key, nothing launches
         return torch.empty_strided(s[2], s[3], dtype=s[1], device="cpu")
     return s[1] if s[0] == "value" else None
 
@@ -267,7 +276,11 @@ class _Recorder:
         fn = getattr(func, "func", func)  # a JitFunction's Python function
         name = f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(func).__name__)}"
         try:  # a name in place of an item: a compile no worker can replay
-            item = (rebuild, self.hints, tuple(_spec(a) for a in args)) if rebuild is not None else name
+            item = (
+                (rebuild, self.hints, tuple(_spec(a) for a in args))
+                if rebuild is not None
+                else name
+            )
         except _Unreplayable as e:
             item = f"{name} ({e} argument)"
         self.calls.append(item)
@@ -276,7 +289,9 @@ class _Recorder:
 def _placeholder(a):
     """A CPU stand-in for a launch argument: same dtype, shape and strides (FlyDSL compiles it, never launches)."""
     if isinstance(a, torch.Tensor):
-        return torch.empty_strided(tuple(a.shape), tuple(a.stride()), dtype=a.dtype, device="cpu")
+        return torch.empty_strided(
+            tuple(a.shape), tuple(a.stride()), dtype=a.dtype, device="cpu"
+        )
     return a
 
 
@@ -309,12 +324,19 @@ def _module_level(func):
 
     fn = getattr(func, "func", None)
     mod, name = getattr(fn, "__module__", None), getattr(fn, "__qualname__", "")
-    if mod and name and "." not in name and getattr(sys.modules.get(mod), name, None) is func:
+    if (
+        mod
+        and name
+        and "." not in name
+        and getattr(sys.modules.get(mod), name, None) is func
+    ):
         return ("attr", mod, name)
     return None
 
 
-def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=True) -> dict:
+def _compile_in_workers(
+    spec: Entry, mode, sizes, args, kwargs, workers, load=True
+) -> dict:
     """Record the mode's compiles, compile them in up to ``workers`` processes into FlyDSL's disk cache, and load
     each size's handles in this process as soon as its items are compiled. ``complete`` in the result: every size
     was loaded so."""
@@ -333,7 +355,12 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=Tr
             spec.fn(*a, **k)
             per_size.append((n, start, len(calls)))
     except Exception as e:  # noqa: BLE001 - a host that cannot run on the recorder: everything compiles here
-        log.warning("kimi_k3_flydsl: %s warm-up recording failed: %s: %s", spec.name, type(e).__name__, e)
+        log.warning(
+            "kimi_k3_flydsl: %s warm-up recording failed: %s: %s",
+            spec.name,
+            type(e).__name__,
+            e,
+        )
         return {"record_error": type(e).__name__}
     finally:
         flyc.compile = real
@@ -346,7 +373,9 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=Tr
         try:
             blob = pickle.dumps(item)
         except Exception:  # noqa: BLE001 - an argument that does not pickle
-            missed.add(f"{item[0][-1] if isinstance(item[0][0], str) else item[0][0][1]} (arguments do not pickle)")
+            missed.add(
+                f"{item[0][-1] if isinstance(item[0][0], str) else item[0][0][1]} (arguments do not pickle)"
+            )
             call_item.append(None)
             continue
         if blob not in index:
@@ -355,7 +384,11 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=Tr
         call_item.append(index[blob])
     # a size loads once all its items are compiled; one an item of which cannot be replayed is left to the final pass
     needs = [(n, {call_item[c] for c in range(lo, hi)}) for n, lo, hi in per_size]
-    stats = {"recorded": len(calls), "replayed": len(items), "record_s": round(time.perf_counter() - t0, 1)}
+    stats = {
+        "recorded": len(calls),
+        "replayed": len(items),
+        "record_s": round(time.perf_counter() - t0, 1),
+    }
     loaded, failed = [], set()
 
     def load_ready(done):
@@ -372,7 +405,11 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=Tr
         t1 = time.perf_counter()
         n_workers = min(workers, len(items))
         errors = _run_workers(items, n_workers, load_ready, failed)
-        stats.update(workers=n_workers, workers_s=round(time.perf_counter() - t1, 1), errors=len(errors))
+        stats.update(
+            workers=n_workers,
+            workers_s=round(time.perf_counter() - t1, 1),
+            errors=len(errors),
+        )
         for e in errors[:3]:
             log.warning("kimi_k3_flydsl: %s warm-up worker: %s", spec.name, e)
     else:
@@ -380,7 +417,12 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers, load=Tr
     stats["loaded"] = sum(loaded)
     if missed:
         stats["not_replayed"] = sorted(missed)
-    stats["complete"] = all(loaded) and len(loaded) == len(needs) and not missed and not stats.get("errors")
+    stats["complete"] = (
+        all(loaded)
+        and len(loaded) == len(needs)
+        and not missed
+        and not stats.get("errors")
+    )
     return stats
 
 
@@ -395,7 +437,13 @@ def _load_size(spec: Entry, mode, n, args, kwargs, real) -> bool:
         spec.fn(*a, **k)
         return True
     except Exception as e:  # noqa: BLE001 - the final pass compiles this size in compile-only mode
-        log.warning("kimi_k3_flydsl: %s warm-up load at %d tokens failed: %s: %s", spec.name, n, type(e).__name__, e)
+        log.warning(
+            "kimi_k3_flydsl: %s warm-up load at %d tokens failed: %s: %s",
+            spec.name,
+            n,
+            type(e).__name__,
+            e,
+        )
         return False
     finally:
         flyc.compile = real
@@ -415,21 +463,45 @@ def _run_workers(items, workers, on_progress, failed) -> list:
 
     dev = torch.cuda.current_device()
     env = dict(os.environ, COMPILE_ONLY="1")
-    env["FLYDSL_GPU_ARCH"] = torch.cuda.get_device_properties(dev).gcnArchName.split(":")[0]
-    var = next((v for v in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES") if os.environ.get(v)), None)
+    env["FLYDSL_GPU_ARCH"] = torch.cuda.get_device_properties(dev).gcnArchName.split(
+        ":"
+    )[0]
+    var = next(
+        (
+            v
+            for v in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+            if os.environ.get(v)
+        ),
+        None,
+    )
     sel = os.environ[var].split(",")[dev] if var else str(dev)
     env[var or "HIP_VISIBLE_DEVICES"] = sel
     # the serving runtime mirrors HIP_VISIBLE_DEVICES into CUDA_VISIBLE_DEVICES; a worker that narrows only one of the two sees
     # them disagree and HIP aborts it ("Conflicting visibility of agent-N"), so narrow the mirror too
-    other = "CUDA_VISIBLE_DEVICES" if var == "HIP_VISIBLE_DEVICES" else "HIP_VISIBLE_DEVICES"
+    other = (
+        "CUDA_VISIBLE_DEVICES"
+        if var == "HIP_VISIBLE_DEVICES"
+        else "HIP_VISIBLE_DEVICES"
+    )
     if var and os.environ.get(other) == os.environ[var]:
         env[other] = sel
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_THIS)))))  # sglang python root
-    env["PYTHONPATH"] = os.pathsep.join([root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    cmd = [sys.executable, "-c", "from sglang.kernels.ops.kimi_k3_flydsl.warm_up import _worker_main; _worker_main()"]
+    root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_THIS))))
+    )  # sglang python root
+    env["PYTHONPATH"] = os.pathsep.join(
+        [root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    cmd = [
+        sys.executable,
+        "-c",
+        "from sglang.kernels.ops.kimi_k3_flydsl.warm_up import _worker_main; _worker_main()",
+    ]
     errors, done = [], set()
     try:
-        with tempfile.TemporaryDirectory(prefix="sglang-k3-flydsl-warmup-") as d, selectors.DefaultSelector() as poll:
+        with (
+            tempfile.TemporaryDirectory(prefix="sglang-k3-flydsl-warmup-") as d,
+            selectors.DefaultSelector() as poll,
+        ):
             path = os.path.join(d, "items.pkl")
             with open(path, "wb") as f:
                 pickle.dump(items, f)
@@ -439,8 +511,14 @@ def _run_workers(items, workers, on_progress, failed) -> list:
                 p = subprocess.Popen(cmd + [path], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=err)  # fmt: skip
                 procs.append((p, err))
-                poll.register(p.stdout.fileno(), selectors.EVENT_READ, [b""])  # unbuffered: os.read per event
-                p.stdin.write("".join(f"{num}\n" for num in range(i, len(items), workers)).encode())
+                poll.register(
+                    p.stdout.fileno(), selectors.EVENT_READ, [b""]
+                )  # unbuffered: os.read per event
+                p.stdin.write(
+                    "".join(
+                        f"{num}\n" for num in range(i, len(items), workers)
+                    ).encode()
+                )
                 p.stdin.close()
             open_procs = len(procs)
             while open_procs:
@@ -496,12 +574,16 @@ def _replay(blob) -> list:
     rebuild, hints, specs = pickle.loads(blob)
     qualname = rebuild[2] if isinstance(rebuild[0], str) else rebuild[0][1]
     try:
-        if isinstance(rebuild[0], str):  # ("attr", module, name): a module-level @flyc.jit function
+        if isinstance(
+            rebuild[0], str
+        ):  # ("attr", module, name): a module-level @flyc.jit function
             exe = getattr(importlib.import_module(rebuild[1]), rebuild[2])
         else:  # ((module, factory), args, kwargs): rebuilt by its @launcher factory
             (module, factory), fargs, fkwargs = rebuild
             exe = getattr(importlib.import_module(module), factory)(*fargs, **fkwargs)
-        (flyc.compile[hints] if hints else flyc.compile)(exe, *[_build(s) for s in specs])
+        (flyc.compile[hints] if hints else flyc.compile)(
+            exe, *[_build(s) for s in specs]
+        )
     except Exception as e:  # noqa: BLE001
         return [f"{qualname}: {type(e).__name__}: {str(e)[:200]}"]
     return []
@@ -534,8 +616,13 @@ def _report(key) -> None:
     frames = [
         f
         for f in traceback.extract_stack()
-        if os.path.abspath(f.filename).startswith(_PACKAGE) and os.path.abspath(f.filename) != _THIS
+        if os.path.abspath(f.filename).startswith(_PACKAGE)
+        and os.path.abspath(f.filename) != _THIS
     ]
     site = f"{frames[-1].filename}:{frames[-1].lineno}" if frames else "?"
-    log.warning("kimi_k3_flydsl: %s (mode %s) compiled a variant after its warm-up, from %s", key[0], key[1], site)
-
+    log.warning(
+        "kimi_k3_flydsl: %s (mode %s) compiled a variant after its warm-up, from %s",
+        key[0],
+        key[1],
+        site,
+    )

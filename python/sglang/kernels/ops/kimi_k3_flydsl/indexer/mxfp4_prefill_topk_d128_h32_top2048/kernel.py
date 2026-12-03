@@ -44,7 +44,15 @@ TMID, TA, TC = 4608, 16128, 3456
 
 
 def _update_dpp(old, src, ctrl, row_mask, bank_mask):
-    return rocdl.update_dpp(I.ir_type, I(old).ir_value(), I(src).ir_value(), ctrl, row_mask, bank_mask, False)
+    return rocdl.update_dpp(
+        I.ir_type,
+        I(old).ir_value(),
+        I(src).ir_value(),
+        ctrl,
+        row_mask,
+        bank_mask,
+        False,
+    )
 
 
 def _readlane(v, lane):
@@ -66,7 +74,13 @@ def _popc(mask):
 def _lane_prefix(mask):
     lo = mask.to(I)
     hi = (mask >> I64(32)).to(I)
-    return I(rocdl.mbcnt_hi(T.i32, as_ir_value(hi), as_ir_value(I(rocdl.mbcnt_lo(T.i32, as_ir_value(lo), as_ir_value(I(0)))))))
+    return I(
+        rocdl.mbcnt_hi(
+            T.i32,
+            as_ir_value(hi),
+            as_ir_value(I(rocdl.mbcnt_lo(T.i32, as_ir_value(lo), as_ir_value(I(0))))),
+        )
+    )
 
 
 def _key_to_float(key):
@@ -88,10 +102,18 @@ def _wave_scan(v, op):
         old = I(0)
     for kk in (1, 2, 4, 8):
         o = _update_dpp(old if op == "add" else v, v, 0x110 + kk, 0xF, 0xF)
-        v = v + I(o) if op == "add" else (fx.max(v, I(o)) if op == "max" else fx.min(v, I(o)))
+        v = (
+            v + I(o)
+            if op == "add"
+            else (fx.max(v, I(o)) if op == "max" else fx.min(v, I(o)))
+        )
     for ctrl, rmask in ((0x142, 0xA), (0x143, 0xC)):
         o = _update_dpp(old if op == "add" else v, v, ctrl, rmask, 0xF)
-        v = v + I(o) if op == "add" else (fx.max(v, I(o)) if op == "max" else fx.min(v, I(o)))
+        v = (
+            v + I(o)
+            if op == "add"
+            else (fx.max(v, I(o)) if op == "max" else fx.min(v, I(o)))
+        )
     return v
 
 
@@ -141,7 +163,11 @@ def _blk_reduce(smem, wave, nw, vals, ops):
         acc = I(smem.wred.ptr[q * nw])
         for w in range_constexpr(1, nw):
             x = I(smem.wred.ptr[q * nw + w])
-            acc = acc + x if ops[q] == "add" else (fx.max(acc, x) if ops[q] == "max" else fx.min(acc, x))
+            acc = (
+                acc + x
+                if ops[q] == "add"
+                else (fx.max(acc, x) if ops[q] == "max" else fx.min(acc, x))
+            )
         outs.append(_uniform(acc))
     fx.gpu.barrier()
     return outs
@@ -168,11 +194,18 @@ def _sample_row(rsrc, row, ks, ke, ks_al, L, wave, g, l16, nw):
         h = ((h >> 16) ^ h) & 0x7FFFFFFF
         is_mid = j < nb_mid
         is_head = (j >= nb_mid) & (j < nb_mid + HEADB)
-        blk = is_mid.select(u0 + h % fx.max(wb, I(1)), is_head.select(j - nb_mid, span - TAILB + (j - nb_mid - HEADB)))
+        blk = is_mid.select(
+            u0 + h % fx.max(wb, I(1)),
+            is_head.select(j - nb_mid, span - TAILB + (j - nb_mid - HEADB)),
+        )
         wj = is_mid.select(wmid, I(1))
         live = j < nlive
         start = ks_al + blk * 64
-        v = fx.Vector(buffer_ops.buffer_load(rsrc, start + l16 * 4, vec_width=4, dtype=F, mask=live))
+        v = fx.Vector(
+            buffer_ops.buffer_load(
+                rsrc, start + l16 * 4, vec_width=4, dtype=F, mask=live
+            )
+        )
         for k in range_constexpr(4):
             e = start + l16 * 4 + k
             ok = live & (e >= ks) & (e < ke)
@@ -194,7 +227,9 @@ def _thresholds(smem, tx, lane, wave, nt, keys, wts, t_mid, t_a, t_c, full=True)
     wsum = I(0)
     for t in range_constexpr(nk):
         wsum = wsum + (keys[t] != INT_MIN).select(wts[t // 4], I(0))
-    pmax, pmin, wtot = _blk_reduce(smem, wave, nw, [kmax, kmin, wsum], ["max", "min", "add"])
+    pmax, pmin, wtot = _blk_reduce(
+        smem, wave, nw, [kmax, kmin, wsum], ["max", "min", "add"]
+    )
     t_mid = fx.max(fx.min(t_mid, wtot), I(1))
     t_a = fx.max(fx.min(t_a, wtot), I(1))
     t_c = fx.max(fx.min(t_c, wtot), I(1))
@@ -205,7 +240,11 @@ def _thresholds(smem, tx, lane, wave, nt, keys, wts, t_mid, t_a, t_c, full=True)
     fx.gpu.barrier()
     for t in range_constexpr(nk):
         kk = keys[t]
-        _hist_add(smem, (kk != INT_MIN).select(_lsr(kk - pmin, sh), I(NBIN) + lane), wts[t // 4])
+        _hist_add(
+            smem,
+            (kk != INT_MIN).select(_lsr(kk - pmin, sh), I(NBIN) + lane),
+            wts[t // 4],
+        )
     fx.gpu.barrier()
     b0, ab0, _ = _scan_hist(smem, lane, t_mid)
     if full:
@@ -218,13 +257,21 @@ def _thresholds(smem, tx, lane, wave, nt, keys, wts, t_mid, t_a, t_c, full=True)
     for t in range_constexpr(nk):
         kk = keys[t]
         mem = (kk != INT_MIN) & (_lsr(kk - pmin, sh) == b0)
-        _hist_add(smem, mem.select(_lsr(kk - pmin, sh1) - (b0 << (sh - sh1)), I(NBIN) + lane), wts[t // 4])
+        _hist_add(
+            smem,
+            mem.select(_lsr(kk - pmin, sh1) - (b0 << (sh - sh1)), I(NBIN) + lane),
+            wts[t // 4],
+        )
     fx.gpu.barrier()
     b1, _, _ = _scan_hist(smem, lane, t_mid - ab0)
     fx.gpu.barrier()
     thr_mid = _key_to_float(pmin + (((b0 << (sh - sh1)) + b1) << sh1))
     if full:
-        return thr_mid, _key_to_float(pmin + (ba << sh)), _key_to_float(pmin + (bc << sh))
+        return (
+            thr_mid,
+            _key_to_float(pmin + (ba << sh)),
+            _key_to_float(pmin + (bc << sh)),
+        )
     return thr_mid, thr_mid, thr_mid
 
 
@@ -241,7 +288,13 @@ def compile_threshold(NT=512):
         wred: fx.Array[fx.Int32, 64]
 
     @flyc.kernel(known_block_size=[NT, 1, 1])
-    def k1(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_meta: fx.Int64, i64_stride: fx.Int64):
+    def k1(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_meta: fx.Int64,
+        i64_stride: fx.Int64,
+    ):
         tx = fx.thread_idx.x
         lane = tx % 64
         wave = _uniform(tx // 64)
@@ -260,18 +313,42 @@ def compile_threshold(NT=512):
         ninf = F(float("-inf")).bitcast(I)
         if exact:
             if tx == 0:
-                buffer_ops.buffer_store(fx.Vector.from_elements([ninf, ninf, ninf, I(0)], dtype=I), meta_r, row * 4)
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements([ninf, ninf, ninf, I(0)], dtype=I),
+                    meta_r,
+                    row * 4,
+                )
         else:
-            rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
+            rsrc = buffer_ops.create_buffer_resource_from_addr(
+                arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4
+            )
             keys, wts = _sample_row(rsrc, row, ks, ke, ks_al, L, wave, g, l16, NW)
-            thr_mid, thr_a, thr_c = _thresholds(smem, tx, lane, wave, NT, keys, wts, I(TMID), I(TA), I(TC), False)
+            thr_mid, thr_a, thr_c = _thresholds(
+                smem, tx, lane, wave, NT, keys, wts, I(TMID), I(TA), I(TC), False
+            )
             if tx == 0:
-                buffer_ops.buffer_store(fx.Vector.from_elements([thr_mid.bitcast(I), thr_a.bitcast(I), thr_c.bitcast(I), I(0)], dtype=I), meta_r, row * 4)
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements(
+                        [thr_mid.bitcast(I), thr_a.bitcast(I), thr_c.bitcast(I), I(0)],
+                        dtype=I,
+                    ),
+                    meta_r,
+                    row * 4,
+                )
 
     @flyc.jit
-    def launch(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_meta: fx.Int64, i64_stride: fx.Int64,
-               rows: fx.Int32, stream: fx.Stream):
-        k1(arg_lg, arg_ks, arg_ke, arg_meta, i64_stride).launch(grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
+    def launch(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_meta: fx.Int64,
+        i64_stride: fx.Int64,
+        rows: fx.Int32,
+        stream: fx.Stream,
+    ):
+        k1(arg_lg, arg_ks, arg_ke, arg_meta, i64_stride).launch(
+            grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream
+        )
 
     return launch
 
@@ -293,14 +370,30 @@ def compile_stream(NT=512, V=4, NC_ST=2):
         cbuf: fx.Array[fx.Int32, 32]
 
     @flyc.kernel(known_block_size=[NT, 1, 1])
-    def k2(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_meta: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64,
-           i64_stride: fx.Int64, i32_cstride: fx.Int32, arg_order: fx.Int64):
+    def k2(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_meta: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+        arg_order: fx.Int64,
+    ):
         tx = fx.thread_idx.x
         lane = tx % 64
         wave = _uniform(tx // 64)
         row = I(fx.block_idx.x)
         if arg_order != I64(0):
-            row = _uniform(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_order), row, vec_width=1, dtype=I))
+            row = _uniform(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_order),
+                    row,
+                    vec_width=1,
+                    dtype=I,
+                )
+            )
         smem = fx.SharedAllocator().allocate(Shared).peek()
 
         ks_r = buffer_ops.create_buffer_resource_from_addr(arg_ks)
@@ -308,16 +401,30 @@ def compile_stream(NT=512, V=4, NC_ST=2):
         meta_r = buffer_ops.create_buffer_resource_from_addr(arg_meta)
         ks = _uniform(buffer_ops.buffer_load(ks_r, row, vec_width=1, dtype=I))
         ke = _uniform(buffer_ops.buffer_load(ke_r, row, vec_width=1, dtype=I))
-        thr = _uniform(buffer_ops.buffer_load(meta_r, row * 4, vec_width=1, dtype=I)).bitcast(F)
+        thr = _uniform(
+            buffer_ops.buffer_load(meta_r, row * 4, vec_width=1, dtype=I)
+        ).bitcast(F)
         L = ke - ks
         ks_al = ks & I(-64)
-        rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
+        rsrc = buffer_ops.create_buffer_resource_from_addr(
+            arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4
+        )
         nit = (ke - ks_al + (CH - 1)) // CH
         wlen = L.bitcast(fx.Uint32)
 
         def load_chunk(i, ok):
-            return [buffer_ops.buffer_load(rsrc, ks_al + i * CH + wave * SW + (v * 64 + lane) * 4, vec_width=4, dtype=F,
-                                           cache_modifier=NC_ST, mask=ok) for v in range_constexpr(V)]
+            return [
+                buffer_ops.buffer_load(
+                    rsrc,
+                    ks_al + i * CH + wave * SW + (v * 64 + lane) * 4,
+                    vec_width=4,
+                    dtype=F,
+                    cache_modifier=NC_ST,
+                    mask=ok,
+                )
+                for v in range_constexpr(V)
+            ]
+
         for i, state in range(0, nit, 1, init=load_chunk(I(0), nit > 0) + [I(0)]):
             cur = [fx.Vector(state[v]) for v in range_constexpr(V)]
             run0 = _uniform(state[V])
@@ -325,8 +432,15 @@ def compile_stream(NT=512, V=4, NC_ST=2):
             base = ks_al + I(i) * CH + wave * SW
             xs = [F(cur[v][k]) for v in range_constexpr(V) for k in range_constexpr(4)]
             if (I(i) == 0) | (I(i) == nit - 1):
-                xs = [((base + (q // 4 * 64 + lane) * 4 + q % 4 - ks).bitcast(fx.Uint32) < wlen).select(xs[q], F(float("nan")))
-                      for q in range_constexpr(V * 4)]
+                xs = [
+                    (
+                        (base + (q // 4 * 64 + lane) * 4 + q % 4 - ks).bitcast(
+                            fx.Uint32
+                        )
+                        < wlen
+                    ).select(xs[q], F(float("nan")))
+                    for q in range_constexpr(V * 4)
+                ]
             hv, incls, tots = [], [], []
             wtot = I(0)
             for v in range_constexpr(V):
@@ -364,21 +478,51 @@ def compile_stream(NT=512, V=4, NC_ST=2):
             res = yield [nxt[v] for v in range_constexpr(V)] + [run0 + itot]
         fx.gpu.barrier()
         count = _uniform(res[V])
-        cand_r = buffer_ops.create_buffer_resource_from_addr(arg_cand, num_records_bytes=NUM_REC)
+        cand_r = buffer_ops.create_buffer_resource_from_addr(
+            arg_cand, num_records_bytes=NUM_REC
+        )
         if tx == 0:
-            buffer_ops.buffer_store(count, buffer_ops.create_buffer_resource_from_addr(arg_cnt), row)
+            buffer_ops.buffer_store(
+                count, buffer_ops.create_buffer_resource_from_addr(arg_cnt), row
+            )
         if (count >= K) & (count <= CAP) | (L <= CAP):
             ncopy = fx.min(fx.min(count, I(CAP)), i32_cstride)
             for c in range(0, (ncopy + (NT - 1)) // NT, 1):
                 j = tx + NT * I(c)
-                buffer_ops.buffer_store(fx.Vector.from_elements([I(smem.lidx.ptr[j]), I(smem.lkey.ptr[j])], dtype=I), cand_r,
-                                        (row * i32_cstride + j) * 2, mask=j < ncopy)
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements(
+                        [I(smem.lidx.ptr[j]), I(smem.lkey.ptr[j])], dtype=I
+                    ),
+                    cand_r,
+                    (row * i32_cstride + j) * 2,
+                    mask=j < ncopy,
+                )
 
     @flyc.jit
-    def launch(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_meta: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64,
-               i64_stride: fx.Int64, i32_cstride: fx.Int32, arg_order: fx.Int64, rows: fx.Int32, stream: fx.Stream):
-        k2(arg_lg, arg_ks, arg_ke, arg_meta, arg_cnt, arg_cand, i64_stride, i32_cstride, arg_order).launch(
-            grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
+    def launch(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_meta: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+        arg_order: fx.Int64,
+        rows: fx.Int32,
+        stream: fx.Stream,
+    ):
+        k2(
+            arg_lg,
+            arg_ks,
+            arg_ke,
+            arg_meta,
+            arg_cnt,
+            arg_cand,
+            i64_stride,
+            i32_cstride,
+            arg_order,
+        ).launch(grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
 
     return launch
 
@@ -402,8 +546,15 @@ def compile_retry(NT=512, V=4, NC_ST=2):
         cbuf: fx.Array[fx.Int32, 32]
 
     @flyc.kernel(known_block_size=[NT, 1, 1])
-    def k2b(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64, i64_stride: fx.Int64,
-            i32_cstride: fx.Int32):
+    def k2b(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+    ):
         tx = fx.thread_idx.x
         lane = tx % 64
         wave = _uniform(tx // 64)
@@ -420,9 +571,13 @@ def compile_retry(NT=512, V=4, NC_ST=2):
         L = ke - ks
         bad = (L > CAP) & ((cnt0 < K) | (cnt0 > CAP))
         if bad:
-            cand_r = buffer_ops.create_buffer_resource_from_addr(arg_cand, num_records_bytes=NUM_REC)
+            cand_r = buffer_ops.create_buffer_resource_from_addr(
+                arg_cand, num_records_bytes=NUM_REC
+            )
             ks_al = ks & I(-64)
-            rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
+            rsrc = buffer_ops.create_buffer_resource_from_addr(
+                arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4
+            )
             nit = (ke - ks_al + (CH - 1)) // CH
             wlen = L.bitcast(fx.Uint32)
 
@@ -440,15 +595,37 @@ def compile_retry(NT=512, V=4, NC_ST=2):
                 return outs
 
             def load_chunk(i, ok):
-                return [buffer_ops.buffer_load(rsrc, ks_al + i * CH + wave * SW + (v * 64 + lane) * 4, vec_width=4, dtype=F,
-                                               cache_modifier=NC_ST, mask=ok) for v in range_constexpr(V)]
+                return [
+                    buffer_ops.buffer_load(
+                        rsrc,
+                        ks_al + i * CH + wave * SW + (v * 64 + lane) * 4,
+                        vec_width=4,
+                        dtype=F,
+                        cache_modifier=NC_ST,
+                        mask=ok,
+                    )
+                    for v in range_constexpr(V)
+                ]
 
             def resample_thresholds(t_mid):
                 keys, wts = _sample_row(rsrc, row, ks, ke, ks_al, L, wave, g, l16, NW)
-                return _thresholds(smem, tx, lane, wave, NT, keys, wts, t_mid, (t_mid * TA) // TMID, (t_mid * TC) // TMID)
+                return _thresholds(
+                    smem,
+                    tx,
+                    lane,
+                    wave,
+                    NT,
+                    keys,
+                    wts,
+                    t_mid,
+                    (t_mid * TA) // TMID,
+                    (t_mid * TC) // TMID,
+                )
 
             def stream_pass(first_c, thr, thr_a, thr_c):
-                for i, state in range(0, nit, 1, init=list(first_c) + [I(0), I(0), I(0)]):
+                for i, state in range(
+                    0, nit, 1, init=list(first_c) + [I(0), I(0), I(0)]
+                ):
                     cur = [fx.Vector(state[v]) for v in range_constexpr(V)]
                     run0 = _uniform(state[V])
                     na0 = _uniform(state[V + 1])
@@ -496,12 +673,23 @@ def compile_retry(NT=512, V=4, NC_ST=2):
                             _sts(smem.lkey, wp, F(cur[v][k]).bitcast(I))
                             pos = pos + hv[v][k].select(I(1), I(0))
                         runv = runv + tots[v]
-                    res = yield [nxt[v] for v in range_constexpr(V)] + [run0 + itot, na0 + ia, nc0 + ic]
+                    res = yield [nxt[v] for v in range_constexpr(V)] + [
+                        run0 + itot,
+                        na0 + ia,
+                        nc0 + ic,
+                    ]
                 return res[V], res[V + 1], res[V + 2]
 
             r0 = fx.max(fx.min((I(TMID) * TMID) // fx.max(cnt0, I(1)), L), I(64))
             ft0 = resample_thresholds(r0)
-            state0 = [r0, I(0), cnt0, ft0[0].bitcast(I), ft0[1].bitcast(I), ft0[2].bitcast(I)] + load_chunk(I(0), nit > 0)
+            state0 = [
+                r0,
+                I(0),
+                cnt0,
+                ft0[0].bitcast(I),
+                ft0[1].bitcast(I),
+                ft0[2].bitcast(I),
+            ] + load_chunk(I(0), nit > 0)
             for att, st in range(0, 2, 1, init=state0):
                 r_c = _uniform(st[0])
                 done_c = _uniform(st[1])
@@ -518,7 +706,9 @@ def compile_retry(NT=512, V=4, NC_ST=2):
                 tc_n = tc_c
                 nf = list(first_c)
                 if done_c == 0:
-                    cnt_n, na_w, nc_w = stream_pass(first_c, tm_c.bitcast(F), ta_c.bitcast(F), tc_c.bitcast(F))
+                    cnt_n, na_w, nc_w = stream_pass(
+                        first_c, tm_c.bitcast(F), ta_c.bitcast(F), tc_c.bitcast(F)
+                    )
                     fx.gpu.barrier()
                     cnt_n = _uniform(cnt_n)
                     n_a, n_c = blk_sum([na_w, nc_w])
@@ -545,15 +735,29 @@ def compile_retry(NT=512, V=4, NC_ST=2):
                 ncopy = fx.min(fx.min(count, I(CAP)), i32_cstride)
                 for c in range(0, (ncopy + (NT - 1)) // NT, 1):
                     j = tx + NT * I(c)
-                    buffer_ops.buffer_store(fx.Vector.from_elements([I(smem.lidx.ptr[j]), I(smem.lkey.ptr[j])], dtype=I), cand_r,
-                                            (row * i32_cstride + j) * 2, mask=j < ncopy)
+                    buffer_ops.buffer_store(
+                        fx.Vector.from_elements(
+                            [I(smem.lidx.ptr[j]), I(smem.lkey.ptr[j])], dtype=I
+                        ),
+                        cand_r,
+                        (row * i32_cstride + j) * 2,
+                        mask=j < ncopy,
+                    )
 
     @flyc.jit
-    def launch(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64, i64_stride: fx.Int64,
-               i32_cstride: fx.Int32, rows: fx.Int32, stream: fx.Stream):
+    def launch(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+        rows: fx.Int32,
+        stream: fx.Stream,
+    ):
         k2b(arg_lg, arg_ks, arg_ke, arg_cnt, arg_cand, i64_stride, i32_cstride).launch(
-            grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
+            grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream
+        )
 
     return launch
-
-

@@ -34,7 +34,11 @@ def lds_load4(byte_addr):
 
 def pk_bf16(a, b):
     """Two fp32 -> two bf16 in a dword (RNE), ``a`` in the low half."""
-    return fx.Int32(fx.rocdl.cvt_pk_bf16_f32(fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))))
+    return fx.Int32(
+        fx.rocdl.cvt_pk_bf16_f32(
+            fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))
+        )
+    )
 
 
 def bf16x2_lo(w):
@@ -49,7 +53,11 @@ def mfma(a, b, acc):
     """v_mfma_f32_16x16x32_bf16: ``a`` / ``b`` are 8 bf16 (4 dwords) per lane, D[4q + e][i] for lane (i, q)."""
     a = Vec(a).bitcast(fx.BFloat16)
     b = Vec(b).bitcast(fx.BFloat16)
-    return Vec(fx.rocdl.mfma_f32_16x16x32_bf16(Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]))
+    return Vec(
+        fx.rocdl.mfma_f32_16x16x32_bf16(
+            Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]
+        )
+    )
 
 
 def lds_load2(byte_addr):

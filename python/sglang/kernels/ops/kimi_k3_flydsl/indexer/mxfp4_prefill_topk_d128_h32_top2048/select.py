@@ -16,7 +16,7 @@ from flydsl.expr.primitive import range_constexpr
 from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
 from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 
-from .kernel import (
+from .kernel import (  # fmt: skip
     CAP,
     HSZA,
     I64,
@@ -40,7 +40,7 @@ from .kernel import (
     _uniform,
     _wave_scan,
     _zero_hist,
-)  # fmt: skip
+)
 
 
 # =====================================================================================================================
@@ -63,8 +63,17 @@ def compile_select(NT=256, POPMAX=64):
         ctl: fx.Array[fx.Int32, 16]
 
     @flyc.kernel(known_block_size=[NT, 1, 1])
-    def k3(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64, arg_out: fx.Int64,
-           i64_stride: fx.Int64, i32_cstride: fx.Int32, i32_out_stride: fx.Int32):
+    def k3(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        arg_out: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+        i32_out_stride: fx.Int32,
+    ):
         tx = fx.thread_idx.x
         lane = tx % 64
         wave = _uniform(tx // 64)
@@ -77,8 +86,12 @@ def compile_select(NT=256, POPMAX=64):
         ks_r = buffer_ops.create_buffer_resource_from_addr(arg_ks)
         ke_r = buffer_ops.create_buffer_resource_from_addr(arg_ke)
         cnt_r = buffer_ops.create_buffer_resource_from_addr(arg_cnt)
-        cand_r = buffer_ops.create_buffer_resource_from_addr(arg_cand, num_records_bytes=NUM_REC)
-        out_r = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=NUM_REC)
+        cand_r = buffer_ops.create_buffer_resource_from_addr(
+            arg_cand, num_records_bytes=NUM_REC
+        )
+        out_r = buffer_ops.create_buffer_resource_from_addr(
+            arg_out, num_records_bytes=NUM_REC
+        )
         ks = _uniform(buffer_ops.buffer_load(ks_r, row, vec_width=1, dtype=I))
         ke = _uniform(buffer_ops.buffer_load(ke_r, row, vec_width=1, dtype=I))
         count = _uniform(buffer_ops.buffer_load(cnt_r, row, vec_width=1, dtype=I))
@@ -88,8 +101,17 @@ def compile_select(NT=256, POPMAX=64):
         good = exact | ((count >= K) & (count <= CAP))
         raw = []
         for q in range_constexpr(PER):
-            raw.append(fx.Vector(buffer_ops.buffer_load(cand_r, (row * i32_cstride + q * NT + tx) * 2, vec_width=2, dtype=I,
-                                                        mask=(q * NT + tx) < i32_cstride)))
+            raw.append(
+                fx.Vector(
+                    buffer_ops.buffer_load(
+                        cand_r,
+                        (row * i32_cstride + q * NT + tx) * 2,
+                        vec_width=2,
+                        dtype=I,
+                        mask=(q * NT + tx) < i32_cstride,
+                    )
+                )
+            )
 
         if good:
             N = fx.min(fx.min(count, I(CAP)), i32_cstride)
@@ -97,11 +119,14 @@ def compile_select(NT=256, POPMAX=64):
             keys = []
             for q in range_constexpr(PER):
                 okq = (q * NT + tx) < N
-                keys.append(okq.select(_float_to_key(I(raw[q][1]).bitcast(F)), I(INT_MIN)))
+                keys.append(
+                    okq.select(_float_to_key(I(raw[q][1]).bitcast(F)), I(INT_MIN))
+                )
                 _sts(smem.lidx, q * NT + tx, I(raw[q][0]) - ks)
 
             def load_idx(q):
                 return I(smem.lidx.ptr[q * NT + tx])
+
             all_sel = N <= K
             kt = I(INT_MIN)
             need_eq = I(0)
@@ -137,7 +162,13 @@ def compile_select(NT=256, POPMAX=64):
                     for q in range_constexpr(PER):
                         mem3 = (keys[q] != INT_MIN) & (_lsr(keys[q] - kmin, sh) == Rv)
                         if mem3:
-                            pp = I(fx.atomic_add(fx.add_offset(smem.ctl.ptr, I(2)), I(1), syncscope="workgroup"))
+                            pp = I(
+                                fx.atomic_add(
+                                    fx.add_offset(smem.ctl.ptr, I(2)),
+                                    I(1),
+                                    syncscope="workgroup",
+                                )
+                            )
                             _sts(smem.tmp, pp, keys[q])
                     fx.gpu.barrier()
                     if tx < pop:
@@ -146,7 +177,10 @@ def compile_select(NT=256, POPMAX=64):
                         ecnt = I(0)
                         for qq, sq in range(0, pop, 1, init=[gcnt, ecnt]):
                             tq = I(smem.tmp.ptr[I(qq)])
-                            rq = yield [sq[0] + (tq > mine).select(I(1), I(0)), sq[1] + (tq == mine).select(I(1), I(0))]
+                            rq = yield [
+                                sq[0] + (tq > mine).select(I(1), I(0)),
+                                sq[1] + (tq == mine).select(I(1), I(0)),
+                            ]
                         gq = rq[0]
                         eq_ = rq[1]
                         if (gq < need_r) & (need_r <= gq + eq_):
@@ -154,7 +188,11 @@ def compile_select(NT=256, POPMAX=64):
                             _sts(smem.ctl, 4, need_r - gq)
                             _sts(smem.ctl, 5, eq_)
                     fx.gpu.barrier()
-                    return _uniform(smem.ctl.ptr[3]), _uniform(smem.ctl.ptr[4]), _uniform(smem.ctl.ptr[5])
+                    return (
+                        _uniform(smem.ctl.ptr[3]),
+                        _uniform(smem.ctl.ptr[4]),
+                        _uniform(smem.ctl.ptr[5]),
+                    )
 
                 sh0 = fx.max(bl - 12, I(0))
                 b0, a0, p0 = do_round(sh0, bl, I(0), need0, True)
@@ -186,7 +224,9 @@ def compile_select(NT=256, POPMAX=64):
             if all_sel:
                 for q in range_constexpr(PER):
                     jq = q * NT + tx
-                    buffer_ops.buffer_store(load_idx(q), out_r, row * i32_out_stride + jq, mask=jq < N)
+                    buffer_ops.buffer_store(
+                        load_idx(q), out_r, row * i32_out_stride + jq, mask=jq < N
+                    )
             else:
                 mgs, mes = [], []
                 for q in range_constexpr(PER):
@@ -209,27 +249,47 @@ def compile_select(NT=256, POPMAX=64):
                     fm1 = fx.max(f - 1, I(0))
                     pfx = _readlane(incl_c[0], fx.min(fm1, I(63)))
                     for ch in range_constexpr(1, len(incl_c)):
-                        pfx = (fm1 >= 64 * ch).select(_readlane(incl_c[ch], fx.min(fx.max(fm1 - 64 * ch, I(0)), I(63))), pfx)
+                        pfx = (fm1 >= 64 * ch).select(
+                            _readlane(
+                                incl_c[ch], fx.min(fx.max(fm1 - 64 * ch, I(0)), I(63))
+                            ),
+                            pfx,
+                        )
                     pk = (f == 0).select(I(0), pfx)
                     gb = (pk & 0xFFFF) + _lane_prefix(mgs[q])
                     eb = ((pk >> 16) & 0xFFFF) + _lane_prefix(mes[q])
                     is_gt = keys[q] > kt
                     is_eq = keys[q] == kt
                     pos6 = gb + fx.min(eb, need_eq)
-                    selv = is_gt | (is_eq & (eb < need_eq))
-                    buffer_ops.buffer_store(load_idx(q), out_r, row * i32_out_stride + pos6, mask=selv)
+                    sel_vec = is_gt | (is_eq & (eb < need_eq))
+                    buffer_ops.buffer_store(
+                        load_idx(q), out_r, row * i32_out_stride + pos6, mask=sel_vec
+                    )
             for i7 in range_constexpr(K // NT + 1):
                 p7 = need0 + tx + NT * i7
-                buffer_ops.buffer_store(I(-1), out_r, row * i32_out_stride + p7, mask=p7 < K)
+                buffer_ops.buffer_store(
+                    I(-1), out_r, row * i32_out_stride + p7, mask=p7 < K
+                )
         else:
-            rsrc = buffer_ops.create_buffer_resource_from_addr(arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4)
+            rsrc = buffer_ops.create_buffer_resource_from_addr(
+                arg_lg + I64(row) * i64_stride * 4, num_records_bytes=i64_stride * 4
+            )
 
             VF = 4
             CHF = NCH * VF
 
             def load_f(ci, ok):
-                return [buffer_ops.buffer_load(rsrc, ks_al + ci * CHF + (v * NT + tx) * 4, vec_width=4, dtype=F, cache_modifier=2, mask=ok)
-                        for v in range_constexpr(VF)]
+                return [
+                    buffer_ops.buffer_load(
+                        rsrc,
+                        ks_al + ci * CHF + (v * NT + tx) * 4,
+                        vec_width=4,
+                        dtype=F,
+                        cache_modifier=2,
+                        mask=ok,
+                    )
+                    for v in range_constexpr(VF)
+                ]
 
             def keys_of(vec, ci, v):
                 e0 = ks_al + ci * CHF + (v * NT + tx) * 4
@@ -271,9 +331,13 @@ def compile_select(NT=256, POPMAX=64):
                             if fx.const_expr(rnd == 0):
                                 idx = valid.select(_lsr(u, 20), I(NBIN) + lane)
                             elif fx.const_expr(rnd == 1):
-                                idx = (valid & (_lsr(u, 20) == ds[0])).select(_lsr(u, 8) & 0xFFF, I(NBIN) + lane)
+                                idx = (valid & (_lsr(u, 20) == ds[0])).select(
+                                    _lsr(u, 8) & 0xFFF, I(NBIN) + lane
+                                )
                             else:
-                                idx = (valid & (_lsr(u, 8) == pref)).select(u & 0xFF, I(NBIN) + lane)
+                                idx = (valid & (_lsr(u, 8) == pref)).select(
+                                    u & 0xFF, I(NBIN) + lane
+                                )
                             hist_add1(idx)
                     yield [nxt[v] for v in range_constexpr(VF)]
                 fx.gpu.barrier()
@@ -285,7 +349,9 @@ def compile_select(NT=256, POPMAX=64):
                     pref = (ds[0] << 12) | d
             kt = ((ds[0] << 20) | (ds[1] << 8) | ds[2]) ^ I(INT_MIN)
             need_eq = need
-            for ci, state in range(0, nch, 1, init=[I(0), I(0)] + load_f(I(0), nch > 0)):
+            for ci, state in range(
+                0, nch, 1, init=[I(0), I(0)] + load_f(I(0), nch > 0)
+            ):
                 sr = state[0]
                 er = state[1]
                 nxt = load_f(I(ci) + 1, (I(ci) + 1) < nch)
@@ -293,31 +359,67 @@ def compile_select(NT=256, POPMAX=64):
                     e0, kk = keys_of(state[2 + v], I(ci), v)
                     eqs = [kk[k] == kt for k in range_constexpr(4)]
                     gts = [kk[k] > kt for k in range_constexpr(4)]
-                    ce = eqs[0].select(I(1), I(0)) + eqs[1].select(I(1), I(0)) + eqs[2].select(I(1), I(0)) + eqs[3].select(I(1), I(0))
+                    ce = (
+                        eqs[0].select(I(1), I(0))
+                        + eqs[1].select(I(1), I(0))
+                        + eqs[2].select(I(1), I(0))
+                        + eqs[3].select(I(1), I(0))
+                    )
                     pe, te = block_scan(ce)
                     sels = []
                     run_e = er + pe
                     for k in range_constexpr(4):
                         sels.append(gts[k] | (eqs[k] & (run_e < need_eq)))
                         run_e = run_e + eqs[k].select(I(1), I(0))
-                    cs4 = sels[0].select(I(1), I(0)) + sels[1].select(I(1), I(0)) + sels[2].select(I(1), I(0)) + sels[3].select(I(1), I(0))
+                    cs4 = (
+                        sels[0].select(I(1), I(0))
+                        + sels[1].select(I(1), I(0))
+                        + sels[2].select(I(1), I(0))
+                        + sels[3].select(I(1), I(0))
+                    )
                     ps, ts = block_scan(cs4)
                     run_s = sr + ps
                     for k in range_constexpr(4):
-                        buffer_ops.buffer_store(e0 + k - ks, out_r, row * i32_out_stride + run_s, mask=sels[k] & (run_s < K))
+                        buffer_ops.buffer_store(
+                            e0 + k - ks,
+                            out_r,
+                            row * i32_out_stride + run_s,
+                            mask=sels[k] & (run_s < K),
+                        )
                         run_s = run_s + sels[k].select(I(1), I(0))
                     sr = sr + ts
                     er = er + te
                 resf = yield [sr, er] + [nxt[v] for v in range_constexpr(VF)]
             for i in range_constexpr(K // NT + 1):
                 p = resf[0] + tx + NT * i
-                buffer_ops.buffer_store(I(-1), out_r, row * i32_out_stride + p, mask=p < K)
+                buffer_ops.buffer_store(
+                    I(-1), out_r, row * i32_out_stride + p, mask=p < K
+                )
 
     @flyc.jit
-    def launch(arg_lg: fx.Int64, arg_ks: fx.Int64, arg_ke: fx.Int64, arg_cnt: fx.Int64, arg_cand: fx.Int64, arg_out: fx.Int64,
-               i64_stride: fx.Int64, i32_cstride: fx.Int32, i32_out_stride: fx.Int32, rows: fx.Int32,
-               stream: fx.Stream):
-        k3(arg_lg, arg_ks, arg_ke, arg_cnt, arg_cand, arg_out, i64_stride, i32_cstride, i32_out_stride).launch(
-            grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
+    def launch(
+        arg_lg: fx.Int64,
+        arg_ks: fx.Int64,
+        arg_ke: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_cand: fx.Int64,
+        arg_out: fx.Int64,
+        i64_stride: fx.Int64,
+        i32_cstride: fx.Int32,
+        i32_out_stride: fx.Int32,
+        rows: fx.Int32,
+        stream: fx.Stream,
+    ):
+        k3(
+            arg_lg,
+            arg_ks,
+            arg_ke,
+            arg_cnt,
+            arg_cand,
+            arg_out,
+            i64_stride,
+            i32_cstride,
+            i32_out_stride,
+        ).launch(grid=(I64(rows), 1, 1), block=(NT, 1, 1), stream=stream)
 
     return launch

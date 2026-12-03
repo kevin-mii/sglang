@@ -9,8 +9,9 @@ Adapted from ROCm/aiter, aiter/ops/flydsl/kernels/sparse_mla_fp8ds_gfx950.py @ a
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.tensor_shim import GTensor, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import GTensor
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
+from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
@@ -251,8 +252,14 @@ def _q_prologue(raw, g):
 
     Returns (q8 hi operands, hi E8M0, q8 lo operands, lo E8M0).
     """
-    va = [[fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)] for v in raw[0]]
-    vb = [[fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)] for v in raw[1]]
+    va = [
+        [fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)]
+        for v in raw[0]
+    ]
+    vb = [
+        [fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)]
+        for v in raw[1]
+    ]
     va = [x for blk in va for x in blk]
     vb = [x for blk in vb for x in blk]
     am = []

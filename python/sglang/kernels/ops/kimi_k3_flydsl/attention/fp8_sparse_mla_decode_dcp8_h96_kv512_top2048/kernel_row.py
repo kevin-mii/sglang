@@ -32,7 +32,9 @@ Preconditions the host cannot check: every per-128 scale is a power of two <= 2^
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.dpp_utils import dpp_xor_f32
-from aiter.ops.flydsl.kernels.tensor_shim import GTensor, buf_base_i64
+from aiter.ops.flydsl.kernels.tensor_shim import GTensor
+from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
+from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -41,6 +43,7 @@ from flydsl.expr.typing import Vector as Vec
 from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 
 from ._primitives import (
+    _L,
     HEADS,
     HG_HEADS,
     LN2,
@@ -49,7 +52,6 @@ from ._primitives import (
     SCALE_CAP_BITS,
     XCDS,
     _BoundedI32,
-    _L,
     _cat,
     _cvt_v8,
     _e8m0_for,
@@ -65,10 +67,7 @@ from ._primitives import (
     _mfma_bf16,
     _mfma_f16,
     _mfma_fp8,
-    _q_load,
-    _q_prologue,
     _quant,
-    _raw,
     _readfirstlane,
     _tr8,
     _xmax,
@@ -90,11 +89,15 @@ Q_SCALE_OFF = 8192
 
 
 def _now():
-    return fx.Int32(fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])))
+    return fx.Int32(
+        fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
+    )
 
 
 def _f32_ptr(addr):
-    return fx.inttoptr(fx.PointerType.get(T.f32, fx.AddressSpace.Shared, 4), fx.Int32(addr))
+    return fx.inttoptr(
+        fx.PointerType.get(T.f32, fx.AddressSpace.Shared, 4), fx.Int32(addr)
+    )
 
 
 def q_prequant_load(q_t, q_row, g):
@@ -119,7 +122,9 @@ def staged_q_frags(base, off, t, g):
     out = []
     for j in range(4):
         a = base + off + (a0 ^ (32 * j))
-        out.append(_cat(_lds_load(T.i32, 4, a, 16), _lds_load(T.i32, 4, a + 256, 16), 4))
+        out.append(
+            _cat(_lds_load(T.i32, 4, a, 16), _lds_load(T.i32, 4, a + 256, 16), 4)
+        )
     return out
 
 
@@ -191,10 +196,15 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
 
         hq = hg * H + t
         if const_expr(PQ):
-            q8, qs, q8l, qsl, qr = q_prequant_load(q_t, (qi * stride_q + hq * stride_qh) // 4, g)
+            q8, qs, q8l, qsl, qr = q_prequant_load(
+                q_t, (qi * stride_q + hq * stride_qh) // 4, g
+            )
         else:
             q_row = (qi * stride_q + hq * stride_qh) // 2
-            qr = [Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4)) for i in range_constexpr(2)]
+            qr = [
+                Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
+                for i in range_constexpr(2)
+            ]
 
         raw0 = fx.Int32(idx_t[r_beg + lane])
         first_slot = _readfirstlane(raw0)
@@ -226,17 +236,29 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
                 tok_lo = 2 * m + (lane >> 5)
                 f = tok_lo ^ (par << 3)
                 ix = fx.Int32(rocdl.ds_bpermute(T.i32, _raw(tok_lo * 4), _raw(ixs)))
-                out.append(kv_base + fx.Int64(ix) * RECORD_BYTES + fx.Int64(((lane & 31) ^ f) * 16))
+                out.append(
+                    kv_base
+                    + fx.Int64(ix) * RECORD_BYTES
+                    + fx.Int64(((lane & 31) ^ f) * 16)
+                )
             return out
 
         def dma_group(s, addrs):
             for m in range_constexpr(8):
-                rocdl.global_load_lds(_global_llvm_ptr(addrs[m]), _lds_llvm_ptr(base + (16 * s + 2 * m) * 512), 16, 0)
+                rocdl.global_load_lds(
+                    _global_llvm_ptr(addrs[m]),
+                    _lds_llvm_ptr(base + (16 * s + 2 * m) * 512),
+                    16,
+                    0,
+                )
 
         def side_loads(ixs):
             row = kv_base + fx.Int64(ixs) * RECORD_BYTES
             scl = fx.Int32(_global_i32(row + fx.Int64(_L + 4 * g), 1))
-            rp = [_global_i32(row + fx.Int64(_L + 16 + 16 * g + 64 * i), 4) for i in range(2)]
+            rp = [
+                _global_i32(row + fx.Int64(_L + 16 + 16 * g + 64 * i), 4)
+                for i in range(2)
+            ]
             return scl, rp
 
         def qk_subtile(s, scl, rp):
@@ -247,7 +269,9 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
             sacc = Vec.filled(4, 0.0, fx.Float32)
             for j in range_constexpr(4):
                 a1 = base + (koff ^ (32 * j))
-                kf = _cat(_lds_load(T.i32, 4, a1, 16), _lds_load(T.i32, 4, a1 + 256, 16), 4)
+                kf = _cat(
+                    _lds_load(T.i32, 4, a1, 16), _lds_load(T.i32, 4, a1 + 256, 16), 4
+                )
                 acc = _mfma_fp8(kf, q8[j], sacc, ses, qs)
                 sacc = _mfma_fp8(kf, q8l[j], acc, ses, qsl)
             for i in range_constexpr(2):
@@ -260,7 +284,10 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
             addrs = [dma_addrs(ssl[k], ixs_l[k]) for k in range(NSLOT)]
             for k in range_constexpr(NSLOT - 1):
                 dma_group(ssl[k], addrs[k])
-            _guarded(valid_last, lambda _s=ssl[NSLOT - 1], _a=addrs[NSLOT - 1]: dma_group(_s, _a))
+            _guarded(
+                valid_last,
+                lambda _s=ssl[NSLOT - 1], _a=addrs[NSLOT - 1]: dma_group(_s, _a),
+            )
             scs, rps = [], []
             for k in range_constexpr(NSLOT):
                 scl_k = fx.Int32(0x3F800000)
@@ -282,10 +309,20 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
                 head = uid >> 2
                 blk = uid & 3
                 sub = lane & 7
-                off = (qi * stride_q + (hg * H + head) * stride_qh) // 2 + blk * 64 + sub * 8
+                off = (
+                    (qi * stride_q + (hg * H + head) * stride_qh) // 2
+                    + blk * 64
+                    + sub * 8
+                )
                 vals = []
-                for v in (Vec(q_t.load(off, vec_size=4)), Vec(q_t.load(off + 4, vec_size=4))):
-                    vals += [fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)]
+                for v in (
+                    Vec(q_t.load(off, vec_size=4)),
+                    Vec(q_t.load(off + 4, vec_size=4)),
+                ):
+                    vals += [
+                        fx.Float32(x)
+                        for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)
+                    ]
                 am = fx.Float32(0.0)
                 for x in vals:
                     am = _fmax(am, _fmax(x, fx.Float32(0.0) - x))
@@ -318,7 +355,11 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
             q8 = staged_q_frags(base, P_OFF, t, g)
-            sw = fx.Int32(fx.ptr_load(_i32_ptr(base + P_OFF + Q_SCALE_OFF + t * 4), result_type=T.i32))
+            sw = fx.Int32(
+                fx.ptr_load(
+                    _i32_ptr(base + P_OFF + Q_SCALE_OFF + t * 4), result_type=T.i32
+                )
+            )
             qs = (sw >> (8 * g)) & 0xFF
             qsl = _lo_scale(qs)
             gpu.barrier()
@@ -372,12 +413,27 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
                     sl.append(x)
                     tmax = _fmax(tmax, x)
             tmax = _xmax(tmax)
-            _lds_store(Vec.from_elements([tmax], fx.Float32), T.f32, base + EX_OFF + (w * 16 + t) * 4, 4)
+            _lds_store(
+                Vec.from_elements([tmax], fx.Float32),
+                T.f32,
+                base + EX_OFF + (w * 16 + t) * 4,
+                4,
+            )
             rocdl.s_waitcnt(lgkmcnt=0)
             gpu.barrier()
-            m_g = fx.Float32(fx.ptr_load(_f32_ptr(base + EX_OFF + t * 4), result_type=T.f32))
+            m_g = fx.Float32(
+                fx.ptr_load(_f32_ptr(base + EX_OFF + t * 4), result_type=T.f32)
+            )
             for j in range_constexpr(1, NW):
-                m_g = _fmax(m_g, fx.Float32(fx.ptr_load(_f32_ptr(base + EX_OFF + (j * 16 + t) * 4), result_type=T.f32)))
+                m_g = _fmax(
+                    m_g,
+                    fx.Float32(
+                        fx.ptr_load(
+                            _f32_ptr(base + EX_OFF + (j * 16 + t) * 4),
+                            result_type=T.f32,
+                        )
+                    ),
+                )
             m_new = _fmax(m_run, m_g)
             alpha = (m_run - m_new).exp2(fastmath="afn")
             m_cl = _fmax(m_new - P_SHIFT, fx.Float32(-1.0e20))
@@ -386,15 +442,32 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
             for x in pl:
                 psum = psum + x
             psum = _xsum(psum)
-            _lds_store(Vec.from_elements([psum], fx.Float32), T.f32, base + EX_OFF + 16 * 4 * NW + (w * 16 + t) * 4, 4)
+            _lds_store(
+                Vec.from_elements([psum], fx.Float32),
+                T.f32,
+                base + EX_OFF + 16 * 4 * NW + (w * 16 + t) * 4,
+                4,
+            )
 
             def store_ps(k):
                 s = ssl[k]
-                hv = Vec.from_elements([pl[4 * k + r] for r in range(4)], fx.Float32).to(fx.Float16).bitcast(fx.Int32)
-                _lds_store(hv, T.i32, base + P_OFF + (s // 2) * 1024 + lane * 16 + (s % 2) * 8, 8)
+                hv = (
+                    Vec.from_elements([pl[4 * k + r] for r in range(4)], fx.Float32)
+                    .to(fx.Float16)
+                    .bitcast(fx.Int32)
+                )
+                _lds_store(
+                    hv,
+                    T.i32,
+                    base + P_OFF + (s // 2) * 1024 + lane * 16 + (s % 2) * 8,
+                    8,
+                )
                 scb = _imin(scs[k], fx.Int32(SCALE_CAP_BITS)).bitcast(fx.Float32)
                 _lds_store(
-                    Vec.from_elements([scb], fx.Float32).to(fx.Float16), T.f16, base + SC_OFF + (g * RT + 16 * s + t) * 2, 2
+                    Vec.from_elements([scb], fx.Float32).to(fx.Float16),
+                    T.f16,
+                    base + SC_OFF + (g * RT + 16 * s + t) * 2,
+                    2,
                 )
 
             for k in range_constexpr(NSLOT - 1):
@@ -404,25 +477,45 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
             gpu.barrier()
             stamp(6)
 
-            l_pass = fx.Float32(fx.ptr_load(_f32_ptr(base + EX_OFF + 16 * 4 * NW + t * 4), result_type=T.f32))
+            l_pass = fx.Float32(
+                fx.ptr_load(
+                    _f32_ptr(base + EX_OFF + 16 * 4 * NW + t * 4), result_type=T.f32
+                )
+            )
             for j in range_constexpr(1, NW):
                 l_pass = l_pass + fx.Float32(
-                    fx.ptr_load(_f32_ptr(base + EX_OFF + 16 * 4 * NW + (j * 16 + t) * 4), result_type=T.f32)
+                    fx.ptr_load(
+                        _f32_ptr(base + EX_OFF + 16 * 4 * NW + (j * 16 + t) * 4),
+                        result_type=T.f32,
+                    )
                 )
             l_new = l_run * alpha + l_pass
             o = [
-                Vec.from_elements([fx.Float32(Vec(o[i])[j]) * alpha for j in range(4)], fx.Float32) for i in range(CPW)
+                Vec.from_elements(
+                    [fx.Float32(Vec(o[i])[j]) * alpha for j in range(4)], fx.Float32
+                )
+                for i in range(CPW)
             ]
             blk_w = (CPW * w) // 8
             for kk in range_constexpr(KKN):
                 pf = _lds_load(T.i32, 4, base + P_OFF + kk * 1024 + lane * 16, 16)
                 sv = [
-                    _lds_load(T.i32, 2, base + SC_OFF + (blk_w * RT + 32 * kk + 16 * sp + 4 * g) * 2, 8)
+                    _lds_load(
+                        T.i32,
+                        2,
+                        base + SC_OFF + (blk_w * RT + 32 * kk + 16 * sp + 4 * g) * 2,
+                        8,
+                    )
                     for sp in range_constexpr(2)
                 ]
-                bfr = (Vec(pf).bitcast(fx.Float16) * Vec(_cat(sv[0], sv[1], 2)).bitcast(fx.Float16)).bitcast(fx.Int32)
+                bfr = (
+                    Vec(pf).bitcast(fx.Float16)
+                    * Vec(_cat(sv[0], sv[1], 2)).bitcast(fx.Float16)
+                ).bitcast(fx.Int32)
                 for d in range_constexpr(CPW):
-                    o[d] = _mfma_f16(_cvt_v8(_tr8(base + (v_off ^ (d * 16)), kk * 16384)), bfr, o[d])
+                    o[d] = _mfma_f16(
+                        _cvt_v8(_tr8(base + (v_off ^ (d * 16)), kk * 16384)), bfr, o[d]
+                    )
             stamp(7)
             scs_n = [fx.Int32(0x3F800000) for _ in range(NSLOT)]
             rps_n = [Vec.filled(4, 0, fx.Int32) for _ in range(2 * NSLOT)]
@@ -437,13 +530,19 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
         o_row = (qi * stride_o + (hg * H + t) * stride_oh) >> 1
         for d in range_constexpr(CPW):
             ov = Vec(fin[2 + d])
-            bf = Vec.from_elements([fx.Float32(ov[j]) * inv_l for j in range(4)], fx.Float32).to(fx.BFloat16)
+            bf = Vec.from_elements(
+                [fx.Float32(ov[j]) * inv_l for j in range(4)], fx.Float32
+            ).to(fx.BFloat16)
             o_t.store(
                 o_row + 8 * (CPW * w + d) + 2 * g,
                 bf.bitcast(fx.Int32),
                 vec_size=2,
             )
-        lse2 = fx.Float32(fin[0]) + fx.Float32(fx.log2(has_l.select(l_fin, fx.Float32(1.0)))) - P_SHIFT
+        lse2 = (
+            fx.Float32(fin[0])
+            + fx.Float32(fx.log2(has_l.select(l_fin, fx.Float32(1.0))))
+            - P_SHIFT
+        )
         lse = has_l.select(lse2 * LN2, fx.Float32(float("-inf")))
         lse_t.store(qi * HEADS + hg * H + t, lse.bitcast(fx.Int32))
         stamp(8)
@@ -465,7 +564,21 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
         idx_bytes,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        kern(Q, KV, IDX, IPTR, OUT, LSE, stride_q, stride_qh, stride_o, stride_oh, c_log2, n_q, idx_bytes).launch(
+        kern(
+            Q,
+            KV,
+            IDX,
+            IPTR,
+            OUT,
+            LSE,
+            stride_q,
+            stride_qh,
+            stride_o,
+            stride_oh,
+            c_log2,
+            n_q,
+            idx_bytes,
+        ).launch(
             grid=(fx.Int64(((n_q * N_HG + XCDS - 1) // XCDS) * XCDS), 1, 1),
             block=(64 * NW, 1, 1),
             stream=stream,
@@ -476,4 +589,6 @@ def compile_decode_row(pre_quantized: bool = False, timing: bool = False):
 
 
 def _i32_ptr(addr):
-    return fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4), fx.Int32(addr))
+    return fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Shared, 4), fx.Int32(addr)
+    )

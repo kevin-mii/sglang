@@ -44,7 +44,15 @@ BT = 64
 LOG2E = 1.4426950408889634
 RCP_LN2 = 1.4426950408889634
 EPS_QK = 1e-6
-REC_W, REC_QG, REC_KGT, REC_AQK, REC_DEC, REC_U, RECORD_BYTES = 0, 16384, 32768, 49152, 57344, 58368, 74752
+REC_W, REC_QG, REC_KGT, REC_AQK, REC_DEC, REC_U, RECORD_BYTES = (
+    0,
+    16384,
+    32768,
+    49152,
+    57344,
+    58368,
+    74752,
+)
 
 PITCH_T = 272  # [64][136] bf16 rows (Kd, Ki)
 PITCH_C = 136  # [128][68] bf16 rows (kb^T, vb^T)
@@ -89,8 +97,6 @@ def lds_st(val, addr, align):
     llvm.store(raw(val), lds_ptr(addr), alignment=align)
 
 
-
-
 def ld4f(addr):
     return Vec(lds_ld(addr, T.vec(4, T.f32), 16))
 
@@ -127,13 +133,21 @@ def barrier():
 def pack_bf16(vals):
     """fp32 values -> bf16 (RNE) packed two per dword; a compiler-visible conversion, so MFMA hazards are handled."""
     n = len(vals)
-    v = Vec.from_elements([fx.Float32(x) for x in vals], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+    v = (
+        Vec.from_elements([fx.Float32(x) for x in vals], fx.Float32)
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)
+    )
     return [fx.Int32(v[k]) for k in range(n // 2)]
 
 
 def pk_bf16(a, b):
     """Two fp32 -> two bf16 in a dword (RNE) by inline asm (cheaper to schedule than the compiler's conversion)."""
-    return fx.Int32(fx.rocdl.cvt_pk_bf16_f32(fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))))
+    return fx.Int32(
+        fx.rocdl.cvt_pk_bf16_f32(
+            fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))
+        )
+    )
 
 
 def bf_lo(w):
@@ -173,7 +187,11 @@ def dpp(v, ctrl, row_mask=0xF, old=None):
     from flydsl._mlir.dialects import rocdl as _rocdl
 
     bits = fx.Float32(v).bitcast(fx.Int32)
-    o = llvm.mlir_undef(T.i32) if old is None else fx.as_ir_value(fx.Float32(old).bitcast(fx.Int32))
+    o = (
+        llvm.mlir_undef(T.i32)
+        if old is None
+        else fx.as_ir_value(fx.Float32(old).bitcast(fx.Int32))
+    )
     r = _rocdl.update_dpp(T.i32, o, fx.as_ir_value(bits), ctrl, row_mask, 0xF, True)
     return fx.Int32(r).bitcast(fx.Float32)
 
@@ -181,7 +199,9 @@ def dpp(v, ctrl, row_mask=0xF, old=None):
 def dpp_i(v, ctrl):
     from flydsl._mlir.dialects import rocdl as _rocdl
 
-    r = _rocdl.update_dpp(T.i32, llvm.mlir_undef(T.i32), fx.as_ir_value(fx.Int32(v)), ctrl, 0xF, 0xF, True)
+    r = _rocdl.update_dpp(
+        T.i32, llvm.mlir_undef(T.i32), fx.as_ir_value(fx.Int32(v)), ctrl, 0xF, 0xF, True
+    )
     return fx.Int32(r)
 
 
@@ -195,25 +215,41 @@ def dot2(a, b, c):
     """c + a.lo * b.lo + a.hi * b.hi for bf16 pairs in dwords (fp32 accumulate)."""
     av = Vec.from_elements([fx.Int32(a)], fx.Int32).bitcast(fx.BFloat16)
     bv = Vec.from_elements([fx.Int32(b)], fx.Int32).bitcast(fx.BFloat16)
-    return fx.Float32(fx.rocdl.fdot2_f32_bf16_(T.f32, raw(av), raw(bv), fx.as_ir_value(fx.Float32(c))))
+    return fx.Float32(
+        fx.rocdl.fdot2_f32_bf16_(T.f32, raw(av), raw(bv), fx.as_ir_value(fx.Float32(c)))
+    )
 
 
 def mfma_bf16(a4, b4, acc):
     a = Vec(a4).bitcast(fx.BFloat16)
     b = Vec(b4).bitcast(fx.BFloat16)
-    return Vec(fx.rocdl.mfma_f32_16x16x32_bf16(Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]))
+    return Vec(
+        fx.rocdl.mfma_f32_16x16x32_bf16(
+            Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]
+        )
+    )
 
 
 def mfma_f32(a, b, c):
     a_, b_, c_, cbsz, abid, blgp = _split_mfma_operands([a, b, c, 0, 0, 0])
-    return Vec(fx.rocdl.mfma_f32_16x16x4f32_(Vec.make_type(4, fx.Float32), a_, b_, c_, cbsz, abid, blgp))
+    return Vec(
+        fx.rocdl.mfma_f32_16x16x4f32_(
+            Vec.make_type(4, fx.Float32), a_, b_, c_, cbsz, abid, blgp
+        )
+    )
 
 
 def swap32(a, b):
     pair = fx.rocdl.permlane32_swap(
-        llvm.StructType.get_literal([T.i32, T.i32]), fx.as_ir_value(fx.Int32(a)), fx.as_ir_value(fx.Int32(b)), False, False
+        llvm.StructType.get_literal([T.i32, T.i32]),
+        fx.as_ir_value(fx.Int32(a)),
+        fx.as_ir_value(fx.Int32(b)),
+        False,
+        False,
     )
-    return fx.Int32(llvm.extractvalue(T.i32, pair, [0])), fx.Int32(llvm.extractvalue(T.i32, pair, [1]))
+    return fx.Int32(llvm.extractvalue(T.i32, pair, [0])), fx.Int32(
+        llvm.extractvalue(T.i32, pair, [1])
+    )
 
 
 def unpack8(v4):
@@ -272,25 +308,42 @@ def prologue_body(
     def sload(rsrc, off):
         return fx.Int32(buffer_ops.buffer_load(rsrc, off, vec_width=1, is_scalar=True))
 
-    tab_r = buffer_ops.create_buffer_resource_from_addr(arg_tab, num_records_bytes=fx.Int32(0x7FFFFFF0))
+    tab_r = buffer_ops.create_buffer_resource_from_addr(
+        arg_tab, num_records_bytes=fx.Int32(0x7FFFFFF0)
+    )
     row = Vec(buffer_ops.buffer_load(tab_r, cid * 4, vec_width=4, is_scalar=True))
-    bos, tn, t0, enc = fx.Int32(row[0]), fx.Int32(row[1]), fx.Int32(row[2]), fx.Int32(row[3])
+    bos, tn, t0, enc = (
+        fx.Int32(row[0]),
+        fx.Int32(row[1]),
+        fx.Int32(row[2]),
+        fx.Int32(row[3]),
+    )
     rows = fx.min(fx.Int32(64), tn - t0)
     slot = enc & 0x3FFFFFFF
     has_init = (enc >> 30) == 0
     first = t0 == 0
 
-    mr = buffer_ops.create_buffer_resource_from_addr(arg_mixed, num_records_bytes=i32_mixed_bytes)
-    gr = buffer_ops.create_buffer_resource_from_addr(arg_rawg, num_records_bytes=fx.Int32(0x7FFFFFF0))
-    br = buffer_ops.create_buffer_resource_from_addr(arg_beta, num_records_bytes=fx.Int32(0x7FFFFFF0))
-    cwr = buffer_ops.create_buffer_resource_from_addr(arg_cw, num_records_bytes=3 * 4 * LP * 4)
+    mr = buffer_ops.create_buffer_resource_from_addr(
+        arg_mixed, num_records_bytes=i32_mixed_bytes
+    )
+    gr = buffer_ops.create_buffer_resource_from_addr(
+        arg_rawg, num_records_bytes=fx.Int32(0x7FFFFFF0)
+    )
+    br = buffer_ops.create_buffer_resource_from_addr(
+        arg_beta, num_records_bytes=fx.Int32(0x7FFFFFF0)
+    )
+    cwr = buffer_ops.create_buffer_resource_from_addr(
+        arg_cw, num_records_bytes=3 * 4 * LP * 4
+    )
     # the sequence's conv-state slot as its own resource, based with a 64-bit address: the runtime's hybrid cache pages give a
     # slot stride of ~10M bf16 (one ~21 MB page), so a 32-bit `slot * stride` offset overflows past slot ~100
     csr = buffer_ops.create_buffer_resource_from_addr(
-        arg_cs + fx.Int64(slot) * fx.Int64(i32_cs_slot) * fx.Int64(2), num_records_bytes=fx.Int32(0x7FFFFFF0)
+        arg_cs + fx.Int64(slot) * fx.Int64(i32_cs_slot) * fx.Int64(2),
+        num_records_bytes=fx.Int32(0x7FFFFFF0),
     )
     wsr = buffer_ops.create_buffer_resource_from_addr(
-        arg_ws + fx.Int64(h * i32_nc + cid) * fx.Int64(RECORD_BYTES), num_records_bytes=RECORD_BYTES
+        arg_ws + fx.Int64(h * i32_nc + cid) * fx.Int64(RECORD_BYTES),
+        num_records_bytes=RECORD_BYTES,
     )
 
     # ---- conv history of the sequence's slot (chunk 0 only) -> LDS [band][pos][128]
@@ -302,10 +355,16 @@ def prologue_body(
     for e in range_constexpr(8):
         ch = hb_i * LP + h * D + hc * 8 + e
         off = ch * i32_cs_dim + hp_i * i32_cs_pos
-        v = buffer_ops.buffer_load(csr, off, vec_width=1, dtype=fx.Int16, mask=hit & first & has_init)
+        v = buffer_ops.buffer_load(
+            csr, off, vec_width=1, dtype=fx.Int16, mask=hit & first & has_init
+        )
         hv.append(fx.Int32(v) & 0xFFFF)
     if hit:
-        st4([hv[2 * k] | (hv[2 * k + 1] << 16) for k in range_constexpr(4)], base + R_HIST + tx * 16, fx.Int32)
+        st4(
+            [hv[2 * k] | (hv[2 * k + 1] << 16) for k in range_constexpr(4)],
+            base + R_HIST + tx * 16,
+            fx.Int32,
+        )
 
     def band_rows(band):
         rowsv = []
@@ -313,12 +372,27 @@ def prologue_body(
             s = t0 + r0 - 3 + j
             valid = (s >= 0) & (s < tn)
             rowsv.append(
-                Vec(buffer_ops.buffer_load(mr, ((bos + s) * i32_ldx + band * LP + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=valid))
+                Vec(
+                    buffer_ops.buffer_load(
+                        mr,
+                        ((bos + s) * i32_ldx + band * LP + h * D + cg * 8) // 2,
+                        vec_width=4,
+                        dtype=fx.Int32,
+                        mask=valid,
+                    )
+                )
             )
         return rowsv
 
     def band_wts(band, half):
-        return [Vec(buffer_ops.buffer_load(cwr, (band * 4 + tap) * LP + h * D + cg * 8 + 4 * half, vec_width=4)) for tap in range_constexpr(4)]
+        return [
+            Vec(
+                buffer_ops.buffer_load(
+                    cwr, (band * 4 + tap) * LP + h * D + cg * 8 + 4 * half, vec_width=4
+                )
+            )
+            for tap in range_constexpr(4)
+        ]
 
     # ---- loads that start the HBM latency early: k band, gate, beta
     dtr = buffer_ops.create_buffer_resource_from_addr(arg_dtb, num_records_bytes=LP * 4)
@@ -326,23 +400,48 @@ def prologue_body(
     for k in range_constexpr(2):
         v4 = Vec(buffer_ops.buffer_load(dtr, h * D + cg * 8 + 4 * k, vec_width=4))
         dtb += [v4[c] for c in range_constexpr(4)]
-    alr = buffer_ops.create_buffer_resource_from_addr(arg_alog, num_records_bytes=NH * 4)
+    alr = buffer_ops.create_buffer_resource_from_addr(
+        arg_alog, num_records_bytes=NH * 4
+    )
     a_exp = fx.math.exp(fx.Float32(buffer_ops.buffer_load(alr, h, vec_width=1)))
     graw = []
     for j in range_constexpr(4):
         live = (r0 + j) < rows
-        graw.append(Vec(buffer_ops.buffer_load(gr, ((bos + t0 + r0 + j) * i32_ldg + h * D + cg * 8) // 2, vec_width=4, dtype=fx.Int32, mask=live)))
+        graw.append(
+            Vec(
+                buffer_ops.buffer_load(
+                    gr,
+                    ((bos + t0 + r0 + j) * i32_ldg + h * D + cg * 8) // 2,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    mask=live,
+                )
+            )
+        )
     betas = []
     for j in range_constexpr(4):
-        bl = buffer_ops.buffer_load(br, (bos + t0 + r0 + j) * i32_ldb + h, vec_width=1, dtype=fx.Int16, mask=(r0 + j) < rows)
-        betas.append(((r0 + j) < rows).select(sigmoid(((fx.Int32(bl) & 0xFFFF) << 16).bitcast(fx.Float32)), fx.Float32(0.0)))
+        bl = buffer_ops.buffer_load(
+            br,
+            (bos + t0 + r0 + j) * i32_ldb + h,
+            vec_width=1,
+            dtype=fx.Int16,
+            mask=(r0 + j) < rows,
+        )
+        betas.append(
+            ((r0 + j) < rows).select(
+                sigmoid(((fx.Int32(bl) & 0xFFFF) << 16).bitcast(fx.Float32)),
+                fx.Float32(0.0),
+            )
+        )
     k_rows = band_rows(1)
 
     # ---- gate: glog, chunk cumsum (log2 units)
     gl = []
     for j in range_constexpr(4):
         vals = unpack8(graw[j])
-        gl.append([f32_lb * sigmoid(a_exp * (vals[c] + dtb[c])) for c in range_constexpr(8)])
+        gl.append(
+            [f32_lb * sigmoid(a_exp * (vals[c] + dtb[c])) for c in range_constexpr(8)]
+        )
     gc = [gl[0]]
     for j in range_constexpr(1, 4):
         gc.append([gc[j - 1][c] + gl[j][c] for c in range_constexpr(8)])
@@ -359,7 +458,10 @@ def prologue_body(
     pa = ld4f(base + R_RT + (run * D + cg * 8) * 4)
     pb = ld4f(base + R_RT + (run * D + cg * 8) * 4 + 16)
     pref = [pa[c] for c in range_constexpr(4)] + [pb[c] for c in range_constexpr(4)]
-    g = [[(pref[c] + gc[j][c]) * RCP_LN2 for c in range_constexpr(8)] for j in range_constexpr(4)]
+    g = [
+        [(pref[c] + gc[j][c]) * RCP_LN2 for c in range_constexpr(8)]
+        for j in range_constexpr(4)
+    ]
 
     if (run % 4) == 0:
         st4(g[0][0:4], base + R_GN + ((run // 4) * D + cg * 8) * 4, fx.Float32)
@@ -368,7 +470,9 @@ def prologue_body(
     if run == last // 4:
         jl = last % 4
         for c in range_constexpr(8):
-            lastv = (jl == 0).select(g[0][c], (jl == 1).select(g[1][c], (jl == 2).select(g[2][c], g[3][c])))
+            lastv = (jl == 0).select(
+                g[0][c], (jl == 1).select(g[1][c], (jl == 2).select(g[2][c], g[3][c]))
+            )
             stf(lastv, base + R_GL + (cg * 8 + c) * 4)
     if cg == 0:
         for j in range_constexpr(4):
@@ -381,15 +485,37 @@ def prologue_body(
 
     if tx < 32:
         lv = ld4f(base + R_GL + tx * 16)
-        buffer_ops.buffer_store(Vec.from_elements([exp2(lv[c]) for c in range_constexpr(4)], fx.Float32), wsr, REC_DEC // 4 + tx * 4, cache_modifier=wcm)
+        buffer_ops.buffer_store(
+            Vec.from_elements([exp2(lv[c]) for c in range_constexpr(4)], fx.Float32),
+            wsr,
+            REC_DEC // 4 + tx * 4,
+            cache_modifier=wcm,
+        )
 
     # bridge table exp2(gn_i - gn_j) of the six off-diagonal block pairs
     for u in range_constexpr(3):
         p = tx // 128 + 2 * u
         c = tx % 128
         ib = (p == 0).select(fx.Int32(1), (p <= 2).select(fx.Int32(2), fx.Int32(3)))
-        jb = (p == 0).select(fx.Int32(0), (p == 1).select(fx.Int32(0), (p == 2).select(fx.Int32(1), (p == 3).select(fx.Int32(0), (p == 4).select(fx.Int32(1), fx.Int32(2))))))
-        stf(exp2(ldf(base + R_GN + (ib * D + c) * 4) - ldf(base + R_GN + (jb * D + c) * 4)), base + R_BR + (p * D + c) * 4)
+        jb = (p == 0).select(
+            fx.Int32(0),
+            (p == 1).select(
+                fx.Int32(0),
+                (p == 2).select(
+                    fx.Int32(1),
+                    (p == 3).select(
+                        fx.Int32(0), (p == 4).select(fx.Int32(1), fx.Int32(2))
+                    ),
+                ),
+            ),
+        )
+        stf(
+            exp2(
+                ldf(base + R_GN + (ib * D + c) * 4)
+                - ldf(base + R_GN + (jb * D + c) * 4)
+            ),
+            base + R_BR + (p * D + c) * 4,
+        )
 
     def band_conv(band, rowsv):
         """conv + silu of the thread's 4 tokens x 8 channels, as bf16 pairs [row][4]."""
@@ -408,12 +534,17 @@ def prologue_body(
             ypre = [[None] * 4 for _ in range_constexpr(4)]
             for cc in range_constexpr(4):
                 c = 4 * half + cc
-                xc = [bf_hi(words[j][c // 2]) if c % 2 else bf_lo(words[j][c // 2]) for j in range_constexpr(7)]
+                xc = [
+                    bf_hi(words[j][c // 2]) if c % 2 else bf_lo(words[j][c // 2])
+                    for j in range_constexpr(7)
+                ]
                 for r in range_constexpr(4):
                     acc = xc[r] * wts[0][cc]
                     for tap in range_constexpr(1, 4):
                         acc = fma(xc[r + tap], wts[tap][cc], acc)
-                    ypre[r][cc] = acc * rcp(fx.Float32(1.0) + exp2(acc * fx.Float32(-LOG2E)))
+                    ypre[r][cc] = acc * rcp(
+                        fx.Float32(1.0) + exp2(acc * fx.Float32(-LOG2E))
+                    )
             for r in range_constexpr(4):
                 yp[r] += pack_bf16(ypre[r])
         return yp
@@ -424,7 +555,9 @@ def prologue_body(
             ss = fx.Float32(0.0)
             for w in yp[r]:
                 ss = dot2(w, w, ss)
-            out.append(((r0 + r) < rows).select(rsqrt(sum16(ss) + EPS_QK), fx.Float32(0.0)))
+            out.append(
+                ((r0 + r) < rows).select(rsqrt(sum16(ss) + EPS_QK), fx.Float32(0.0))
+            )
         return out
 
     def unp(yp_row):
@@ -432,7 +565,11 @@ def prologue_body(
 
     def tile_store(res, vals_per_row):
         for r in range_constexpr(4):
-            st4(pack8(vals_per_row[r]), base + res + (r0 + r) * PITCH_T + cg * 16, fx.Int32)
+            st4(
+                pack8(vals_per_row[r]),
+                base + res + (r0 + r) * PITCH_T + cg * 16,
+                fx.Int32,
+            )
 
     # ---- k band
     cbk = [exp2(fx.min(glast[c] - gn[c], fx.Float32(0.0))) for c in range_constexpr(8)]
@@ -448,10 +585,20 @@ def prologue_body(
             kn = [yv[c] * rk[r] for c in range_constexpr(8)]
             e1 = [exp2(g[r][c] - gn[c]) for c in range_constexpr(8)]
             e2 = [exp2(gn[c] - g[r][c]) for c in range_constexpr(8)]
-            st4(pack8([kn[c] * e1[c] for c in range_constexpr(8)]), base + R_KD + (r0 + r) * PITCH_T + cg * 16, fx.Int32)
-            st4(pack8([kn[c] * e2[c] for c in range_constexpr(8)]), base + R_KI + (r0 + r) * PITCH_T + cg * 16, fx.Int32)
+            st4(
+                pack8([kn[c] * e1[c] for c in range_constexpr(8)]),
+                base + R_KD + (r0 + r) * PITCH_T + cg * 16,
+                fx.Int32,
+            )
+            st4(
+                pack8([kn[c] * e2[c] for c in range_constexpr(8)]),
+                base + R_KI + (r0 + r) * PITCH_T + cg * 16,
+                fx.Int32,
+            )
             kgv.append([kn[c] * (e2[c] * cbk[c]) for c in range_constexpr(8)])
-            kbv.append([kn[c] * betas[r] * (e1[c] * egn[c]) for c in range_constexpr(8)])
+            kbv.append(
+                [kn[c] * betas[r] * (e1[c] * egn[c]) for c in range_constexpr(8)]
+            )
         kg_pairs.append([pk_bf16(kgv[0][c], kgv[1][c]) for c in range_constexpr(8)])
         kb_pairs.append([pk_bf16(kbv[0][c], kbv[1][c]) for c in range_constexpr(8)])
     kb_pk = [[kb_pairs[0][c], kb_pairs[1][c]] for c in range_constexpr(8)]
@@ -470,8 +617,12 @@ def prologue_body(
         chan = c + hf
         i_ch = (cg % 2) * 8 + chan
         frag = ((cg // 2) * 2 + ks_t) * 64 + qq * 16 + i_ch
-        buffer_ops.buffer_store(Vec.from_elements(lo + hi_, fx.Int32), wsr, (REC_KGT + frag * 16) // 4, cache_modifier=wcm)
-
+        buffer_ops.buffer_store(
+            Vec.from_elements(lo + hi_, fx.Int32),
+            wsr,
+            (REC_KGT + frag * 16) // 4,
+            cache_modifier=wcm,
+        )
 
     # ---- loads of the q band issued ahead of the Akk matrix phase
     q_rows = band_rows(0)
@@ -493,7 +644,9 @@ def prologue_body(
         b1 = ld4f(base + R_BR + (pidx * D + 32 * ks + 4 * lg + 16) * 4)
         vals = unpack8([frag[k] for k in range_constexpr(4)])
         bs = [b0[k] for k in range_constexpr(4)] + [b1[k] for k in range_constexpr(4)]
-        return Vec.from_elements(pack_bf16([vals[k] * bs[k] for k in range_constexpr(8)]), fx.Int32)
+        return Vec.from_elements(
+            pack_bf16([vals[k] * bs[k] for k in range_constexpr(8)]), fx.Int32
+        )
 
     def pair_accs(pairs, qd_res):
         """Accumulators of several block pairs, their MFMA chains interleaved."""
@@ -536,7 +689,11 @@ def prologue_body(
         yv = unp(yp[r])
         qn = [yv[c] * rq[r] * f32_scale for c in range_constexpr(8)]
         e1 = [exp2(g[r][c] - gn[c]) for c in range_constexpr(8)]
-        st4(pack8([qn[c] * e1[c] for c in range_constexpr(8)]), base + R_KD + (r0 + r) * PITCH_T + cg * 16, fx.Int32)
+        st4(
+            pack8([qn[c] * e1[c] for c in range_constexpr(8)]),
+            base + R_KD + (r0 + r) * PITCH_T + cg * 16,
+            fx.Int32,
+        )
         w4 = pack8([qn[c] * (e1[c] * egq[c]) for c in range_constexpr(8)])
         send = [h0.select(w4[2], w4[0]), h0.select(w4[3], w4[1])]
         recv = [dpp_i(send[0], 0x4E), dpp_i(send[1], 0x4E)]
@@ -546,7 +703,12 @@ def prologue_body(
         q_c = 2 * (cg % 2) + hc_
         tok16 = 4 * (run % 4) + r
         frag = ((run // 4) * 4 + cg // 4) * 64 + q_c * 16 + tok16
-        buffer_ops.buffer_store(Vec.from_elements(lo + hi_, fx.Int32), wsr, (REC_QG + frag * 16) // 4, cache_modifier=wcm)
+        buffer_ops.buffer_store(
+            Vec.from_elements(lo + hi_, fx.Int32),
+            wsr,
+            (REC_QG + frag * 16) // 4,
+            cache_modifier=wcm,
+        )
     yp = band_conv(2, v_rows)
     yv = [unp(yp[r]) for r in range_constexpr(4)]
     vb_pk = []
@@ -560,7 +722,12 @@ def prologue_body(
     for w_i in range_constexpr(4):
         if role == w_i:
             gs = list(range(w_i, 8, 4))
-            need = [(groups[gi][0], jb) for gi in gs for jb in range(2 * groups[gi][1], 2 * groups[gi][1] + 2) if jb <= groups[gi][0]]
+            need = [
+                (groups[gi][0], jb)
+                for gi in gs
+                for jb in range(2 * groups[gi][1], 2 * groups[gi][1] + 2)
+                if jb <= groups[gi][0]
+            ]
             accd = dict(zip(need, pair_accs(need, R_KD)))
             for gi in gs:
                 ib, ks2 = groups[gi]
@@ -572,10 +739,18 @@ def prologue_body(
                         acc = accd[(ib, jb)]
                         vals = [acc[e] for e in range_constexpr(4)]
                         if ib == jb:
-                            vals = [(4 * lg + e <= cg).select(vals[e], zero) for e in range_constexpr(4)]
+                            vals = [
+                                (4 * lg + e <= cg).select(vals[e], zero)
+                                for e in range_constexpr(4)
+                            ]
                         tiles.append(vals)
                 words = pack_bf16(tiles[0] + tiles[1])
-                buffer_ops.buffer_store(Vec.from_elements(words, fx.Int32), wsr, (REC_AQK + ((ib * 2 + ks2) * 64 + lane) * 16) // 4, cache_modifier=wcm)
+                buffer_ops.buffer_store(
+                    Vec.from_elements(words, fx.Int32),
+                    wsr,
+                    (REC_AQK + ((ib * 2 + ks2) * 64 + lane) * 16) // 4,
+                    cache_modifier=wcm,
+                )
     barrier()
 
     # ---- (I + L)^-1: diagonal blocks by forward substitution (wave 0, one block per 16-lane group)
@@ -603,6 +778,7 @@ def prologue_body(
         for i in range_constexpr(16):
             stf(xs[i], ai_addr + (i * 16 + cg) * 4)
     barrier()
+
     def mm_acc(a_addr_fn, b_addr_fn, acc):
         for kk in range_constexpr(0, 16, 4):
             acc = mfma_f32(ldf(a_addr_fn(kk)), ldf(b_addr_fn(kk)), acc)
@@ -616,20 +792,35 @@ def prologue_body(
                 acc = Vec.filled(4, 0.0, fx.Float32)
                 for m in range_constexpr(j_b, i_b):
                     acc = mm_acc(
-                        lambda kk: base + R_L + lblk(i_b, m) * 1024 + (cg * 16 + kk + lg) * 4,
-                        lambda kk: base + R_AINV + lblk(m, j_b) * 1024 + ((kk + lg) * 16 + cg) * 4,
+                        lambda kk: (
+                            base + R_L + lblk(i_b, m) * 1024 + (cg * 16 + kk + lg) * 4
+                        ),
+                        lambda kk: (
+                            base
+                            + R_AINV
+                            + lblk(m, j_b) * 1024
+                            + ((kk + lg) * 16 + cg) * 4
+                        ),
                         acc,
                     )
                 scr = base + R_SCR + w_i * 1024
                 for e in range_constexpr(4):
                     stf(acc[e], scr + ((4 * lg + e) * 16 + cg) * 4)
                 r_ = mm_acc(
-                    lambda kk: base + R_AINV + lblk(i_b, i_b) * 1024 + (cg * 16 + kk + lg) * 4,
+                    lambda kk: (
+                        base + R_AINV + lblk(i_b, i_b) * 1024 + (cg * 16 + kk + lg) * 4
+                    ),
                     lambda kk: scr + ((kk + lg) * 16 + cg) * 4,
                     Vec.filled(4, 0.0, fx.Float32),
                 )
                 for e in range_constexpr(4):
-                    stf(zero - r_[e], base + R_AINV + lblk(i_b, j_b) * 1024 + ((4 * lg + e) * 16 + cg) * 4)
+                    stf(
+                        zero - r_[e],
+                        base
+                        + R_AINV
+                        + lblk(i_b, j_b) * 1024
+                        + ((4 * lg + e) * 16 + cg) * 4,
+                    )
         barrier()
     # A as bf16 blocks [ib][jb][16][16], zero above the diagonal
     jb_t = tx % 4
@@ -669,25 +860,45 @@ def prologue_body(
                 b = rd_a(nt, ks)
                 acc = mfma_bf16(a, b, acc)
             accs.append(acc)
-        words = pack_bf16([zero - accs[0][e] for e in range_constexpr(4)] + [zero - accs[1][e] for e in range_constexpr(4)])
-        buffer_ops.buffer_store(Vec.from_elements(words, fx.Int32), wsr, (REC_W + ((nt * 4 + role) * 64 + lane) * 16) // 4, cache_modifier=wcm)
+        words = pack_bf16(
+            [zero - accs[0][e] for e in range_constexpr(4)]
+            + [zero - accs[1][e] for e in range_constexpr(4)]
+        )
+        buffer_ops.buffer_store(
+            Vec.from_elements(words, fx.Int32),
+            wsr,
+            (REC_W + ((nt * 4 + role) * 64 + lane) * 16) // 4,
+            cache_modifier=wcm,
+        )
     # u = A (beta v): wave w owns v tiles 2w, 2w + 1
     for vt2 in range_constexpr(2):
         for mt in range_constexpr(4):
             acc = Vec.filled(4, 0.0, fx.Float32)
-            for ks in (range(2) if mt >= 2 else range(1)):
+            for ks in range(2) if mt >= 2 else range(1):
                 a = rd_a(mt, ks)
                 b = rd_c(R_VBT, 16 * (2 * role + vt2) + cg, ks)
                 acc = mfma_bf16(a, b, acc)
             words = pack_bf16([acc[e] for e in range_constexpr(4)])
-            buffer_ops.buffer_store(Vec.from_elements(words, fx.Int32), wsr, (REC_U + (((2 * role + vt2) * 4 + mt) * 64 + lane) * 8) // 4, cache_modifier=wcm)
+            buffer_ops.buffer_store(
+                Vec.from_elements(words, fx.Int32),
+                wsr,
+                (REC_U + (((2 * role + vt2) * 4 + mt) * 64 + lane) * 8) // 4,
+                cache_modifier=wcm,
+            )
 
     if const_expr(arg_flags is not None):
         fx.rocdl.s_waitcnt(vmcnt=0)
         barrier()
         if tx < WALK_GROUPS:
-            fr = buffer_ops.create_buffer_resource_from_addr(arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0))
-            buffer_ops.buffer_store(fx.Int32(1), fr, ((h * i32_nc + cid) * WALK_GROUPS + tx) * FLAG_STRIDE, cache_modifier=0x10)
+            fr = buffer_ops.create_buffer_resource_from_addr(
+                arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0)
+            )
+            buffer_ops.buffer_store(
+                fx.Int32(1),
+                fr,
+                ((h * i32_nc + cid) * WALK_GROUPS + tx) * FLAG_STRIDE,
+                cache_modifier=0x10,
+            )
 
     # ---- roll the conv state: the last 3 raw inputs of the sequence (chunk 0 only; history is in LDS)
     if first:
@@ -699,12 +910,27 @@ def prologue_body(
             dim = band * LP + h * D + cc
             for p in range_constexpr(3):
                 s = tn - 3 + p
-                rv = buffer_ops.buffer_load(mr, (bos + s) * i32_ldx + dim, vec_width=1, dtype=fx.Int16, mask=(s >= 0) & okc)
+                rv = buffer_ops.buffer_load(
+                    mr,
+                    (bos + s) * i32_ldx + dim,
+                    vec_width=1,
+                    dtype=fx.Int16,
+                    mask=(s >= 0) & okc,
+                )
                 hp = fx.min(fx.max(s + 3, fx.Int32(0)), fx.Int32(2))
-                hvv = fx.Int32(fx.Int16(lds_ld(base + R_HIST + ((band * 3 + hp) * 128 + cc) * 2, T.i16, 2)))
+                hvv = fx.Int32(
+                    fx.Int16(
+                        lds_ld(
+                            base + R_HIST + ((band * 3 + hp) * 128 + cc) * 2, T.i16, 2
+                        )
+                    )
+                )
                 val = (s >= 0).select(fx.Int32(rv) & 0xFFFF, hvv & 0xFFFF)
                 buffer_ops.buffer_store(
-                    raw(val.to(fx.Int16)), csr, dim * i32_cs_dim + p * i32_cs_pos, mask=okc
+                    raw(val.to(fx.Int16)),
+                    csr,
+                    dim * i32_cs_dim + p * i32_cs_pos,
+                    mask=okc,
                 )
 
 
@@ -737,9 +963,31 @@ def compile_prologue():
         f32_scale: fx.Float32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        prologue_body(fx.Int32(fx.ptrtoint(smem.buf.ptr)), fx.Int32(fx.block_idx.x), fx.Int32(fx.block_idx.y), fx.Int32(fx.block_idx.x),
-                      arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
-                      i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale)
+        prologue_body(
+            fx.Int32(fx.ptrtoint(smem.buf.ptr)),
+            fx.Int32(fx.block_idx.x),
+            fx.Int32(fx.block_idx.y),
+            fx.Int32(fx.block_idx.x),
+            arg_mixed,
+            i32_ldx,
+            i32_mixed_bytes,
+            arg_rawg,
+            i32_ldg,
+            arg_beta,
+            i32_ldb,
+            arg_alog,
+            arg_dtb,
+            arg_cw,
+            arg_cs,
+            i32_cs_slot,
+            i32_cs_dim,
+            i32_cs_pos,
+            arg_tab,
+            arg_ws,
+            i32_nc,
+            f32_lb,
+            f32_scale,
+        )
 
     @flyc.jit
     def launch(
@@ -765,8 +1013,25 @@ def compile_prologue():
         stream: fx.Stream,
     ):
         kernel(
-            arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs,
-            i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale,
+            arg_mixed,
+            i32_ldx,
+            i32_mixed_bytes,
+            arg_rawg,
+            i32_ldg,
+            arg_beta,
+            i32_ldb,
+            arg_alog,
+            arg_dtb,
+            arg_cw,
+            arg_cs,
+            i32_cs_slot,
+            i32_cs_dim,
+            i32_cs_pos,
+            arg_tab,
+            arg_ws,
+            i32_nc,
+            f32_lb,
+            f32_scale,
         ).launch(grid=(fx.Int64(i32_nc), NH, 1), block=(256, 1, 1), stream=stream)
 
     return launch
@@ -783,14 +1048,36 @@ def chunk_table(cu_seqlens, chunk_indices, state_indices, has_initial_state):
     bos = cu_seqlens[seq]
     tn = cu_seqlens[seq + 1] - bos
     enc = state_indices[seq] | ((~has_initial_state[seq]).to(torch.int32) << 30)
-    return torch.stack([bos, tn, chunk_indices[:, 1] * 64, enc], 1).to(torch.int32).contiguous()
+    return (
+        torch.stack([bos, tn, chunk_indices[:, 1] * 64, enc], 1)
+        .to(torch.int32)
+        .contiguous()
+    )
 
 
-def prologue(mixed, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, conv_weight, conv_state, state_indices,
-             has_initial_state, cu_seqlens, chunk_indices, ws=None, table=None):
+def prologue(
+    mixed,
+    raw_g,
+    beta_logit,
+    A_log,
+    dt_bias,
+    lower_bound,
+    scale,
+    conv_weight,
+    conv_state,
+    state_indices,
+    has_initial_state,
+    cu_seqlens,
+    chunk_indices,
+    ws=None,
+    table=None,
+):
     """Workspace records [H, Nc, RECORD_BYTES] uint8 of the chunks of ``cu_seqlens``; rolls ``conv_state`` in place."""
     nc = chunk_indices.shape[0]
-    assert mixed.dtype == raw_g.dtype == beta_logit.dtype == torch.bfloat16 and mixed.stride(-1) == raw_g.stride(-1) == beta_logit.stride(-1) == 1
+    assert (
+        mixed.dtype == raw_g.dtype == beta_logit.dtype == torch.bfloat16
+        and mixed.stride(-1) == raw_g.stride(-1) == beta_logit.stride(-1) == 1
+    )
     assert mixed.stride(0) % 8 == 0 and conv_state.stride(0) < 2**31 // 2
     if ws is None:
         ws = torch.empty(NH, nc, RECORD_BYTES, dtype=torch.uint8, device=mixed.device)
@@ -799,9 +1086,25 @@ def prologue(mixed, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, conv_
         table = chunk_table(cu_seqlens, chunk_indices, state_indices, has_initial_state)
     _run_compiled(
         _launcher(),
-        mixed.data_ptr(), mixed.stride(0), mixed.shape[0] * mixed.stride(0) * 2,
-        raw_g.data_ptr(), raw_g.stride(-3) if raw_g.dim() > 2 else raw_g.stride(0), beta_logit.data_ptr(), beta_logit.stride(-2),
-        A_log.data_ptr(), dt_bias.data_ptr(), conv_weight.data_ptr(), cs.data_ptr(), cs.stride(0), cs.stride(1), cs.stride(2),
-        table.data_ptr(), ws.data_ptr(), nc, float(lower_bound), float(scale), torch.cuda.current_stream(),
+        mixed.data_ptr(),
+        mixed.stride(0),
+        mixed.shape[0] * mixed.stride(0) * 2,
+        raw_g.data_ptr(),
+        raw_g.stride(-3) if raw_g.dim() > 2 else raw_g.stride(0),
+        beta_logit.data_ptr(),
+        beta_logit.stride(-2),
+        A_log.data_ptr(),
+        dt_bias.data_ptr(),
+        conv_weight.data_ptr(),
+        cs.data_ptr(),
+        cs.stride(0),
+        cs.stride(1),
+        cs.stride(2),
+        table.data_ptr(),
+        ws.data_ptr(),
+        nc,
+        float(lower_bound),
+        float(scale),
+        torch.cuda.current_stream(),
     )
     return ws

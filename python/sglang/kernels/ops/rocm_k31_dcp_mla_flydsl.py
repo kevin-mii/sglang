@@ -530,9 +530,7 @@ def init_dcp_q_gather(
 
         comm = _Q_GATHER_COMMS.get(key)
         if comm is None:
-            comm = QueryGatherComm(
-                rank=rank, group=cpu_group, device=dev, mode=mode
-            )
+            comm = QueryGatherComm(rank=rank, group=cpu_group, device=dev, mode=mode)
             _Q_GATHER_COMMS[key] = comm
 
         q_a = torch.zeros((16, MLA_Q_LORA_RANK), dtype=torch.bfloat16, device=dev)
@@ -598,7 +596,9 @@ def init_dcp_q_gather(
             dist.barrier(group=cpu_group)
         return True
     except Exception as e:
-        logger.warning("k31_flydsl dcp8_q_bproj_wuk_gather (%s) init/warmup failed: %s", mode, e)
+        logger.warning(
+            "k31_flydsl dcp8_q_bproj_wuk_gather (%s) init/warmup failed: %s", mode, e
+        )
         return False
 
 
@@ -634,7 +634,13 @@ def k31_flydsl_dcp8_q_bproj_wuk_gather(
     return_q8: bool = False,
     out: Optional[torch.Tensor] = None,
     out_q8: Optional[torch.Tensor] = None,
-) -> Optional[Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]]:
+) -> Optional[
+    Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        torch.Tensor,
+    ]
+]:
     """Fused DCP8 q_b_proj + W_UK absorb + all-gather over 8 ranks.
 
     In `mode="q"` (default, 1 launch, recommended):
@@ -715,9 +721,7 @@ def k31_flydsl_dcp8_q_bproj_wuk_gather(
 
     if return_bf16:
         if out is None:
-            out = q_a.new_empty(
-                (m, MLA_NUM_HEADS, MLA_KV_LORA_RANK + MLA_QK_ROPE_DIM)
-            )
+            out = q_a.new_empty((m, MLA_NUM_HEADS, MLA_KV_LORA_RANK + MLA_QK_ROPE_DIM))
         elif (
             out.shape != (m, MLA_NUM_HEADS, MLA_KV_LORA_RANK + MLA_QK_ROPE_DIM)
             or out.dtype != torch.bfloat16
@@ -773,7 +777,9 @@ def k31_flydsl_dcp8_q_bproj_wuk_gather(
 # ---------------------------------------------------------------------------
 
 
-def _as_paged_fp8_ds_mla_view(kv_cache: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+def _as_paged_fp8_ds_mla_view(
+    kv_cache: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
     """Zero-copy view of SGLang's `DSATokenToKVPool.kv_buffer[layer]` into
     `uint8 [pages, 64, 656]` with `stride(0) % 16 == 0`, or None if incompatible."""
     if kv_cache is None or kv_cache.element_size() != 1:
@@ -900,7 +906,8 @@ def k31_flydsl_qkv_a_norm_kv_insert(
         or qkv_a.dtype != torch.bfloat16
         or qkv_a.stride(1) != 1
         or qkv_a.stride(0) % 8 != 0
-        or qkv_a.shape[1] < (MLA_QKV_A_MIN_COLS + (160 if index_side is not None else 0))
+        or qkv_a.shape[1]
+        < (MLA_QKV_A_MIN_COLS + (160 if index_side is not None else 0))
     ):
         return None
     if (
@@ -1314,7 +1321,9 @@ def k31_flydsl_fp4_prefill_topk(
     ):
         return None
 
-    from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_topk_d128_h32_top2048 import topk_rows
+    from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_topk_d128_h32_top2048 import (
+        topk_rows,
+    )
 
     topk_rows(logits, ks, ke_t, out, order=order)
 
@@ -1348,7 +1357,7 @@ def warmup_all_k31_dcp_mla_flydsl(
         "dcp_vup_combine": False,
         "dcp_q_gather": False,
         "qkv_a_norm_kv_insert": False,
-            "fp4_prefill_topk": False,
+        "fp4_prefill_topk": False,
     }
     if not k31_dcp_mla_available() or _is_capturing():
         return results

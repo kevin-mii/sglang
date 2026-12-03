@@ -7,19 +7,33 @@ buffers, and the kernel returns once all eight ranks' heads arrived (flags.py)."
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
-from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-from .flags import DATA_OFF, FREE_OFF, LINE, READY_OFF, WORDS, flag_store, sel8, spin, ticket_add
+
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
+
+from .flags import (
+    DATA_OFF,
+    FREE_OFF,
+    LINE,
+    READY_OFF,
+    WORDS,
+    flag_store,
+    sel8,
+    spin,
+    ticket_add,
+)
 from .ops import mfma, pk_bf16
 
 L, P, QW, OW = 512, 128, 192, 576
 GROUPS = L // 64
 KS = P // 32
 SYS = 0x11
-PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}}
+PRELOAD_HINTS = {
+    "llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}
+}
 
 
 def pack_w_uk(w_uk_t):
@@ -86,17 +100,30 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
         mine = sel8(me, bases)
         sm = fx.SharedAllocator().allocate(Shared).peek()
         v16 = fx.logical_divide(
-            fx.make_view(fx.recast_iter(fx.Int32, sm.t.ptr), fx.make_layout(mtok * row4 * 4, 1)), fx.make_layout(4, 1)
+            fx.make_view(
+                fx.recast_iter(fx.Int32, sm.t.ptr), fx.make_layout(mtok * row4 * 4, 1)
+            ),
+            fx.make_layout(4, 1),
         )
         atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
         sr = buffer_ops.create_buffer_resource_from_addr(state, num_records_bytes=16)
-        epoch = fx.Int32(buffer_ops.buffer_load(sr, 0, vec_width=1, dtype=fx.Int32, is_scalar=True))
+        epoch = fx.Int32(
+            buffer_ops.buffer_load(sr, 0, vec_width=1, dtype=fx.Int32, is_scalar=True)
+        )
         if mode == "push":
             if (bid == 0) & (tx < 8):
-                flag_store(sel8(tx, bases) + FREE_OFF + fx.Int64(me * (LINE * 4)), epoch + 1)
-        wr = buffer_ops.create_buffer_resource_from_addr(weight, num_records_bytes=heads * L * P * 2)
-        qr = buffer_ops.create_buffer_resource_from_addr(q, num_records_bytes=fx.Int64(rows) * fx.Int64(sq * 2))
-        dst = buffer_ops.create_buffer_resource_from_addr(out, num_records_bytes=fx.Int64(rows) * (heads * OW * 2))
+                flag_store(
+                    sel8(tx, bases) + FREE_OFF + fx.Int64(me * (LINE * 4)), epoch + 1
+                )
+        wr = buffer_ops.create_buffer_resource_from_addr(
+            weight, num_records_bytes=heads * L * P * 2
+        )
+        qr = buffer_ops.create_buffer_resource_from_addr(
+            q, num_records_bytes=fx.Int64(rows) * fx.Int64(sq * 2)
+        )
+        dst = buffer_ops.create_buffer_resource_from_addr(
+            out, num_records_bytes=fx.Int64(rows) * (heads * OW * 2)
+        )
         aw = []
         for gi in range_constexpr(gpw):
             grp = sl * (GROUPS // ns) + wave * gpw + gi
@@ -106,7 +133,8 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
                         Vec(
                             buffer_ops.buffer_load(
                                 wr,
-                                (((h * GROUPS + grp) * 4 + jj) * KS + s) * 256 + lane * 4,
+                                (((h * GROUPS + grp) * 4 + jj) * KS + s) * 256
+                                + lane * 4,
                                 vec_width=4,
                                 dtype=fx.Int32,
                             )
@@ -136,13 +164,22 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
             if mode == "push":
                 for p in range_constexpr(8):
                     d = buffer_ops.create_buffer_resource_from_addr(
-                        bases[p] + DATA_OFF, num_records_bytes=fx.Int64(rows) * (96 * OW * 2)
+                        bases[p] + DATA_OFF,
+                        num_records_bytes=fx.Int64(rows) * (96 * OW * 2),
                     )
                     buffer_ops.buffer_store(
-                        vec, d, tok * (96 * OW // 2) + me * (12 * OW // 2) + h * (OW // 2) + off, mask=live
+                        vec,
+                        d,
+                        tok * (96 * OW // 2)
+                        + me * (12 * OW // 2)
+                        + h * (OW // 2)
+                        + off,
+                        mask=live,
                     )
             else:
-                buffer_ops.buffer_store(vec, dst, tok * (heads * OW // 2) + h * (OW // 2) + off, mask=live)
+                buffer_ops.buffer_store(
+                    vec, dst, tok * (heads * OW // 2) + h * (OW // 2) + off, mask=live
+                )
 
         for gi in range_constexpr(gpw):
             grp = sl * (GROUPS // ns) + wave * gpw + gi
@@ -152,12 +189,25 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
                     c = Vec.filled(4, 0.0, fx.Float32)
                     for s in range_constexpr(KS):
                         c = mfma(aw[(gi * 4 + jj) * KS + s], bq[i * KS + s], c)
-                    packed += [pk_bf16(c[2 * z], c[2 * z + 1]) for z in range_constexpr(2)]
+                    packed += [
+                        pk_bf16(c[2 * z], c[2 * z + 1]) for z in range_constexpr(2)
+                    ]
                 for z in range_constexpr(2):
                     tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                     tmp.store(Vec.from_elements(packed[4 * z : 4 * z + 4], fx.Int32))
                     fx.copy(
-                        atom, tmp, fx.slice(v16, (None, (i * 16 + lane % 16) * row4 + grp * 8 + z * 4 + lane // 16))
+                        atom,
+                        tmp,
+                        fx.slice(
+                            v16,
+                            (
+                                None,
+                                (i * 16 + lane % 16) * row4
+                                + grp * 8
+                                + z * 4
+                                + lane // 16,
+                            ),
+                        ),
                     )
         fx.gpu.barrier()
         for r in range_constexpr((mtok * lat4 + nthr - 1) // nthr):
@@ -178,7 +228,11 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
                 live = (tk < mtok) & (tok < rows)
                 v = Vec(
                     buffer_ops.buffer_load(
-                        qr, tok * (sq // 2) + h * (QW // 2) + 64 + ch * 4, vec_width=4, dtype=fx.Int32, mask=live
+                        qr,
+                        tok * (sq // 2) + h * (QW // 2) + 64 + ch * 4,
+                        vec_width=4,
+                        dtype=fx.Int32,
+                        mask=live,
                     )
                 )
                 emit(v, tok, 256 + ch * 4, live)
@@ -186,12 +240,18 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             if tx < 8:
-                flag_store(sel8(tx, bases) + READY_OFF + fx.Int64((me * WORDS + bid) * 4), epoch + 1)
+                flag_store(
+                    sel8(tx, bases) + READY_OFF + fx.Int64((me * WORDS + bid) * 4),
+                    epoch + 1,
+                )
             if bid < 8:
                 for jw in range_constexpr((WORDS + nthr - 1) // nthr):
                     w = tx + jw * nthr
                     if w < g2:
-                        spin(mine + READY_OFF + fx.Int64((bid * WORDS + w) * 4), epoch + 1)
+                        spin(
+                            mine + READY_OFF + fx.Int64((bid * WORDS + w) * 4),
+                            epoch + 1,
+                        )
             fx.gpu.barrier()
             if tx == 0:
                 old = ticket_add(state + 4)
@@ -236,8 +296,15 @@ def compile_wuk(heads, mt, ns, mode="local", wpe=1):
             me,
             state,
             g2,
-            value_attrs={"rocdl.waves_per_eu": wpe, "rocdl.flat_work_group_size": f"{nthr},{nthr}"},
-        ).launch(grid=(fx.Int64(((rows + mtok - 1) // mtok) * heads * ns), 1, 1), block=(nthr, 1, 1), stream=stream)
+            value_attrs={
+                "rocdl.waves_per_eu": wpe,
+                "rocdl.flat_work_group_size": f"{nthr},{nthr}",
+            },
+        ).launch(
+            grid=(fx.Int64(((rows + mtok - 1) // mtok) * heads * ns), 1, 1),
+            block=(nthr, 1, 1),
+            stream=stream,
+        )
 
     launch_w_uk.compile_hints = PRELOAD_HINTS
     launch_w_uk.kernel_name = name

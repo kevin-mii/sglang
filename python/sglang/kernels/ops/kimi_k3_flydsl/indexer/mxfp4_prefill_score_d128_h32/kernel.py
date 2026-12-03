@@ -52,13 +52,23 @@ def _permlane_swap(swap, x, y):
 
 def _vop(asm, *args):
     return F(
-        llvm.inline_asm(T.f32, [F(a).ir_value() for a in args], asm, "=v" + ",v" * len(args), has_side_effects=False)
+        llvm.inline_asm(
+            T.f32,
+            [F(a).ir_value() for a in args],
+            asm,
+            "=v" + ",v" * len(args),
+            has_side_effects=False,
+        )
     )
 
 
 def _global_i32(addr, words, nontemporal=False):
-    ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4 * words), I64(addr))
-    return fx.generic_load(ptr, dtype=fx.Vector[I, words], nontemporal=nontemporal).ir_value()
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4 * words), I64(addr)
+    )
+    return fx.generic_load(
+        ptr, dtype=fx.Vector[I, words], nontemporal=nontemporal
+    ).ir_value()
 
 
 def _add(a, b):
@@ -130,10 +140,14 @@ def compile_score_rows(rows_per_cta: int, waves: int):
             q_r = buffer_ops.create_buffer_resource_from_addr(arg_q)
             qs_r = buffer_ops.create_buffer_resource_from_addr(arg_qs)
             w_r = buffer_ops.create_buffer_resource_from_addr(arg_w)
-            out_r = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=MAX_OUT_BYTES)
+            out_r = buffer_ops.create_buffer_resource_from_addr(
+                arg_out, num_records_bytes=MAX_OUT_BYTES
+            )
             atoms = [
                 fx.make_mma_atom(
-                    fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, Float4E2M1FN, Float4E2M1FN, opsel_a=0, opsel_b=nt)
+                    fx.rocdl.cdna4.MFMA_Scale(
+                        16, 16, 128, Float4E2M1FN, Float4E2M1FN, opsel_a=0, opsel_b=nt
+                    )
                 )
                 for nt in range(4)
             ]
@@ -144,15 +158,30 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                 for mi in range_constexpr(2):
                     head = row * HEADS + mi * 16 + l
                     frag = fx.make_rmem_tensor(4, I)
-                    frag.store(fx.Vector(buffer_ops.buffer_load(q_r, head * 16 + g * 4, vec_width=4, dtype=I)))
+                    frag.store(
+                        fx.Vector(
+                            buffer_ops.buffer_load(
+                                q_r, head * 16 + g * 4, vec_width=4, dtype=I
+                            )
+                        )
+                    )
                     ops.append(frag)
                 q_ops.append(ops)
-                dw = I(buffer_ops.buffer_load(qs_r, (row * 4 + g) * 16 + l, vec_width=1, dtype=I))
+                dw = I(
+                    buffer_ops.buffer_load(
+                        qs_r, (row * 4 + g) * 16 + l, vec_width=1, dtype=I
+                    )
+                )
                 q_sc.append([dw >> I(8 * mi) for mi in range(2)])
                 wl = []
                 for mi in range_constexpr(2):
                     w2 = fx.Vector(
-                        buffer_ops.buffer_load(w_r, (row * HEADS + mi * 16 + g * 4) // 2, vec_width=2, dtype=I)
+                        buffer_ops.buffer_load(
+                            w_r,
+                            (row * HEADS + mi * 16 + g * 4) // 2,
+                            vec_width=2,
+                            dtype=I,
+                        )
                     )
                     d0, d1 = I(w2[0]), I(w2[1])
                     vals = [
@@ -169,7 +198,10 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                 keys = arg_kv + I64(page) * I64(PAGE_KEY_BYTES)
                 scales = arg_kvs + I64(page) * I64(PAGE_SCALE_BYTES)
                 kvs = fx.Vector(_global_i32(scales + I64(g * 64 + l * 4), 1))[0]
-                kv = [_global_i32(keys + I64(g * 1024 + l * 16 + nt * 256), 4, True) for nt in range(4)]
+                kv = [
+                    _global_i32(keys + I64(g * 1024 + l * 16 + nt * 256), 4, True)
+                    for nt in range(4)
+                ]
                 return kv, kvs
 
             def mfma_row(r, bfrags, kvs):
@@ -179,7 +211,15 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                     for mi in range_constexpr(2):
                         acc = fx.make_rmem_tensor(4, F)
                         acc.store(fx.full(4, 0.0, F))
-                        fx.gemm(atoms[nt], acc, q_ops[r][mi], bfrags[nt], acc, scale_a=q_sc[r][mi], scale_b=kvs)
+                        fx.gemm(
+                            atoms[nt],
+                            acc,
+                            q_ops[r][mi],
+                            bfrags[nt],
+                            acc,
+                            scale_a=q_sc[r][mi],
+                            scale_b=kvs,
+                        )
                         pair.append(acc)
                     accs.append(pair)
                 return accs
@@ -194,8 +234,16 @@ def compile_score_rows(rows_per_cta: int, waves: int):
                         for e in range_constexpr(4):
                             w = w_l[r][mi][e]
                             x = x4[e]
-                            lin = _vop("v_mul_f32 $0, $1, $2", x, w) if lin is None else _fma(x, w, lin)
-                            mag = _vop("v_mul_f32 $0, |$1|, $2", x, w) if mag is None else _fma_abs(x, w, mag)
+                            lin = (
+                                _vop("v_mul_f32 $0, $1, $2", x, w)
+                                if lin is None
+                                else _fma(x, w, lin)
+                            )
+                            mag = (
+                                _vop("v_mul_f32 $0, |$1|, $2", x, w)
+                                if mag is None
+                                else _fma_abs(x, w, mag)
+                            )
                     tiles.append(_add(lin, mag))
                 x, y = _permlane_swap(rocdl.permlane32_swap, tiles[0], tiles[2])
                 low = _add(x, y)
@@ -254,8 +302,20 @@ def compile_score_rows(rows_per_cta: int, waves: int):
         stream: fx.Stream,
     ):
         score_rows_kernel(
-            arg_q, arg_qs, arg_w, arg_kv, arg_kvs, arg_ks, arg_ke, arg_out,
-            i32_stride, i32_rows, i32_groups, i32_splits, i32_last_page, f_weight_scale,
+            arg_q,
+            arg_qs,
+            arg_w,
+            arg_kv,
+            arg_kvs,
+            arg_ks,
+            arg_ke,
+            arg_out,
+            i32_stride,
+            i32_rows,
+            i32_groups,
+            i32_splits,
+            i32_last_page,
+            f_weight_scale,
         ).launch(grid=(I64(grid_x), 1, 1), block=(waves * 64, 1, 1), stream=stream)
 
     return launch

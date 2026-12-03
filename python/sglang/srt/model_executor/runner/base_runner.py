@@ -413,6 +413,7 @@ class BaseRunner(ABC):
                 is_lse_base_on_e=True,
             )
             logger.info("ROCm K3.1 DCP8 MLA FlyDSL warmup: %s", res)
+
     def _pre_initialize_pcie_ipc_workspace(self):
         """Build the PCIe-IPC all-reduce workspace before graph capture.
 

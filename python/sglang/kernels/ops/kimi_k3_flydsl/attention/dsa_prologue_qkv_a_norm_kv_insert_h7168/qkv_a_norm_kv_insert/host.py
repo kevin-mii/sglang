@@ -4,12 +4,11 @@
 
 import functools
 import struct
+from dataclasses import dataclass
 
 import torch
 
 from sglang.kernels.ops.kimi_k3_flydsl.warm_up import entry
-
-from dataclasses import dataclass
 
 from ..common import on_gfx950
 from ..index_key import PAGE_BYTES
@@ -43,8 +42,15 @@ def _get_kernel(insert: bool, index: bool):
     return _kernel.compile_qkv_a_norm_kv_insert(insert, index)
 
 
-def supports_qkv_a_norm_kv_insert(qkv_a: torch.Tensor, kv_cache: torch.Tensor | None) -> bool:
-    if not on_gfx950() or qkv_a.dtype != torch.bfloat16 or qkv_a.dim() != 2 or qkv_a.stride(1) != 1:
+def supports_qkv_a_norm_kv_insert(
+    qkv_a: torch.Tensor, kv_cache: torch.Tensor | None
+) -> bool:
+    if (
+        not on_gfx950()
+        or qkv_a.dtype != torch.bfloat16
+        or qkv_a.dim() != 2
+        or qkv_a.stride(1) != 1
+    ):
         return False
     if qkv_a.shape[1] < _kernel.ROW or qkv_a.stride(0) % 8:
         return False
@@ -79,11 +85,19 @@ def _qkv_a_norm_kv_insert(
     n = qkv_a.shape[0]
     if n == 0:
         return
-    assert qkv_a.dtype == torch.bfloat16 and qkv_a.stride(1) == 1 and qkv_a.stride(0) % 8 == 0
+    assert (
+        qkv_a.dtype == torch.bfloat16
+        and qkv_a.stride(1) == 1
+        and qkv_a.stride(0) % 8 == 0
+    )
     assert qkv_a.shape[1] >= (_kernel.ROW + (_kernel.D + _kernel.HEADS if index else 0))
     for w, d in ((q_norm_weight, _kernel.Q), (kv_norm_weight, _kernel.KV)):
         assert w.dtype == torch.bfloat16 and w.is_contiguous() and w.numel() == d
-    assert q_out.dtype == kv_out.dtype == torch.bfloat16 and q_out.is_contiguous() and kv_out.is_contiguous()
+    assert (
+        q_out.dtype == kv_out.dtype == torch.bfloat16
+        and q_out.is_contiguous()
+        and kv_out.is_contiguous()
+    )
     assert q_out.shape == (n, _kernel.Q) and kv_out.shape == (n, _kernel.KV)
     insert = kv_cache is not None and slot_mapping is not None
     if insert:
@@ -96,15 +110,22 @@ def _qkv_a_norm_kv_insert(
         n_slots = page_b = cache_ptr = slot_ptr = 0
     if index is not None:
         i_ptrs = (
-            index.ln_weight.data_ptr(), index.ln_bias.data_ptr(), index.cache.data_ptr(),
-            index.slot_mapping.data_ptr(), index.weights.data_ptr(),
+            index.ln_weight.data_ptr(),
+            index.ln_bias.data_ptr(),
+            index.cache.data_ptr(),
+            index.slot_mapping.data_ptr(),
+            index.weights.data_ptr(),
         )
         i_args = (
             struct.unpack("<i", struct.pack("<f", index.weight_scale))[0],
-            min(n, index.slot_mapping.shape[0]), index.cache.stride(0),
+            min(n, index.slot_mapping.shape[0]),
+            index.cache.stride(0),
         )
         assert index.cache.shape[1:] == (64, 68) and index.cache.stride(0) >= PAGE_BYTES
-        assert index.slot_mapping.dtype == torch.int64 and index.weights.shape == (n, _kernel.HEADS)
+        assert index.slot_mapping.dtype == torch.int64 and index.weights.shape == (
+            n,
+            _kernel.HEADS,
+        )
         assert index.weights.dtype == torch.float32 and index.weights.is_contiguous()
         assert index.ln_weight.dtype == index.ln_bias.dtype == torch.bfloat16
     else:
@@ -130,13 +151,34 @@ def _qkv_a_norm_kv_insert(
     )
 
 
-def _mode(qkv_a, q_norm_weight, kv_norm_weight, eps, q_out, kv_out, kv_cache=None, slot_mapping=None, index=None):
+def _mode(
+    qkv_a,
+    q_norm_weight,
+    kv_norm_weight,
+    eps,
+    q_out,
+    kv_out,
+    kv_cache=None,
+    slot_mapping=None,
+    index=None,
+):
     """What a call fixes about its kernel (``sglang.kernels.ops.kimi_k3_flydsl.warm_up``; the token count does not)."""
     return (kv_cache is not None and slot_mapping is not None, index is not None)
 
 
-def _inputs(mode, n, qkv_a, q_norm_weight, kv_norm_weight, eps, q_out, kv_out, kv_cache=None, slot_mapping=None,
-            index=None):
+def _inputs(
+    mode,
+    n,
+    qkv_a,
+    q_norm_weight,
+    kv_norm_weight,
+    eps,
+    q_out,
+    kv_out,
+    kv_cache=None,
+    slot_mapping=None,
+    index=None,
+):
     """One token (zeros; slot -1 writes nothing)."""
     dev = qkv_a.device
     x = torch.zeros((n, qkv_a.shape[1]), dtype=torch.bfloat16, device=dev)
@@ -145,11 +187,30 @@ def _inputs(mode, n, qkv_a, q_norm_weight, kv_norm_weight, eps, q_out, kv_out, k
     slots = torch.full((n,), -1, dtype=torch.int64, device=dev) if mode[0] else None
     side = None
     if mode[1]:
-        side = IndexSide(index.ln_weight, index.ln_bias, index.cache, torch.full((n,), -1, dtype=torch.int64, device=dev),
-                         torch.empty((n, _kernel.HEADS), dtype=torch.float32, device=dev), index.weight_scale)
-    return (x, q_norm_weight, kv_norm_weight, eps, q, kv, kv_cache if mode[0] else None, slots, side), {}
+        side = IndexSide(
+            index.ln_weight,
+            index.ln_bias,
+            index.cache,
+            torch.full((n,), -1, dtype=torch.int64, device=dev),
+            torch.empty((n, _kernel.HEADS), dtype=torch.float32, device=dev),
+            index.weight_scale,
+        )
+    return (
+        x,
+        q_norm_weight,
+        kv_norm_weight,
+        eps,
+        q,
+        kv,
+        kv_cache if mode[0] else None,
+        slots,
+        side,
+    ), {}
 
 
 qkv_a_norm_kv_insert = entry(
-    "attention/dsa_prologue_qkv_a_norm_kv_insert_h7168:qkv_a", mode=_mode, sizes=lambda mode: (1,), inputs=_inputs
+    "attention/dsa_prologue_qkv_a_norm_kv_insert_h7168:qkv_a",
+    mode=_mode,
+    sizes=lambda mode: (1,),
+    inputs=_inputs,
 )(_qkv_a_norm_kv_insert)

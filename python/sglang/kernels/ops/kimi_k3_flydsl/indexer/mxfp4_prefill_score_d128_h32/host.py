@@ -13,7 +13,9 @@ from . import kernel as _kernel
 
 ROWS_PER_CTA = 8
 WAVES = 4
-TARGET_CTAS = 1024  # four workgroups per CU: the key window is split until the grid fills the GPU
+TARGET_CTAS = (
+    1024  # four workgroups per CU: the key window is split until the grid fills the GPU
+)
 MIN_PAGES_PER_SPLIT = 16
 
 
@@ -37,7 +39,19 @@ def _sizes(mode):
     return (ROWS_PER_CTA,)
 
 
-def _warm_inputs(mode, n, q_payload, q_scale, weights, key_payload, key_scale, ks, ke, out, weight_scale=1.0):
+def _warm_inputs(
+    mode,
+    n,
+    q_payload,
+    q_scale,
+    weights,
+    key_payload,
+    key_scale,
+    ks,
+    ke,
+    out,
+    weight_scale=1.0,
+):
     dev = q_payload.device
     pages = 1
     return (
@@ -55,7 +69,12 @@ def _warm_inputs(mode, n, q_payload, q_scale, weights, key_payload, key_scale, k
     )
 
 
-@entry("indexer.mxfp4_prefill_score_d128_h32", mode=_mode, sizes=_sizes, inputs=_warm_inputs)
+@entry(
+    "indexer.mxfp4_prefill_score_d128_h32",
+    mode=_mode,
+    sizes=_sizes,
+    inputs=_warm_inputs,
+)
 def score_rows(
     q_payload: torch.Tensor,
     q_scale: torch.Tensor,
@@ -71,10 +90,26 @@ def score_rows(
     positions of the window's pages outside it are unspecified."""
     rows = q_payload.shape[0]
     pages = key_payload.shape[0]
-    assert q_payload.shape[1:] == (32, 64) and q_payload.is_contiguous() and q_scale.is_contiguous()
-    assert key_payload.shape[1:] == (1, 4, 64, 16) and key_payload.is_contiguous() and key_scale.is_contiguous()
-    assert weights.dtype == torch.bfloat16 and weights.is_contiguous() and weights.shape == (rows, 32)
-    assert ks.dtype == ke.dtype == torch.int32 and out.dtype == torch.float32 and out.stride(1) == 1
+    assert (
+        q_payload.shape[1:] == (32, 64)
+        and q_payload.is_contiguous()
+        and q_scale.is_contiguous()
+    )
+    assert (
+        key_payload.shape[1:] == (1, 4, 64, 16)
+        and key_payload.is_contiguous()
+        and key_scale.is_contiguous()
+    )
+    assert (
+        weights.dtype == torch.bfloat16
+        and weights.is_contiguous()
+        and weights.shape == (rows, 32)
+    )
+    assert (
+        ks.dtype == ke.dtype == torch.int32
+        and out.dtype == torch.float32
+        and out.stride(1) == 1
+    )
     assert out.shape[0] == rows and out.shape[1] >= pages * 64 or rows == 0
     assert out.numel() * 4 <= _kernel.MAX_OUT_BYTES, "logit tile above 2 GiB"
     if rows == 0:

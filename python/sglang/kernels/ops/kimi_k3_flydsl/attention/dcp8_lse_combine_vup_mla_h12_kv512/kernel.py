@@ -23,17 +23,19 @@ after every peer's flags of the call in between, which it sets after its own pre
 
 Control block (int32 words): flags [0, 192), counter 700, start words 1024 + workgroup.
 """
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
-from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .reference import H, HPR, L, V, WORLD
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
+
+from .reference import HPR, WORLD, H, L, V
 
 NT = 256
 UNITS = 2 * H
@@ -56,11 +58,19 @@ def _ptr(elem, addr_i64, align):
 def _volatile_load_v4(addr_i64):
     """A system-coherent 16-byte load the compiler neither hoists out of a spin loop nor drops."""
     ty = ir.VectorType.get([4], T.i32)
-    return Vec(_llvm.LoadOp(ty, _ptr(T.i32, addr_i64, 16).llvm_ptr, alignment=16, volatile_=True).result)
+    return Vec(
+        _llvm.LoadOp(
+            ty, _ptr(T.i32, addr_i64, 16).llvm_ptr, alignment=16, volatile_=True
+        ).result
+    )
 
 
 def _pk_bf16(a, b):
-    return fx.Int32(fx.rocdl.cvt_pk_bf16_f32(fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))))
+    return fx.Int32(
+        fx.rocdl.cvt_pk_bf16_f32(
+            fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))
+        )
+    )
 
 
 def grid_of(m_tiles):
@@ -73,7 +83,11 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
     sigmoid(gate))`` with a bf16 ``gate`` [T, 12 * 128]."""
     assert 1 <= m_tiles <= MAX_TILES
     base = grid_of(m_tiles) - 1
-    name = f"dcp8_lse_combine_vup_mla_h12_kv512_m{m_tiles}" + ("_e" if base_e else "_2") + ("_gate" if gated else "")
+    name = (
+        f"dcp8_lse_combine_vup_mla_h12_kv512_m{m_tiles}"
+        + ("_e" if base_e else "_2")
+        + ("_gate" if gated else "")
+    )
 
     @fx.struct
     class Shared:
@@ -110,7 +124,9 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
         me_ctl = fx.Int64(tab[8 + i32_rank])
         pool_dst = fx.Int64(tab[xcd])
         ctl_dst = fx.Int64(tab[8 + xcd])
-        ctl = buffer_ops.create_buffer_resource_from_addr(me_ctl, num_records_bytes=CTL_BYTES)
+        ctl = buffer_ops.create_buffer_resource_from_addr(
+            me_ctl, num_records_bytes=CTL_BYTES
+        )
         neg_inf = fx.Float32(float("-inf"))
         rows = i32_mmax * HPR
         lse_off = fx.Int64(WORLD) * fx.Int64(rows) * 256
@@ -119,7 +135,16 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
             return fx.Int32(
                 fx.rocdl.readfirstlane(
                     T.i32,
-                    fx.Int32(buffer_ops.buffer_load(ctl, SEQ_WORD, vec_width=1, dtype=fx.Int32, cache_modifier=SYS)) + 1,
+                    fx.Int32(
+                        buffer_ops.buffer_load(
+                            ctl,
+                            SEQ_WORD,
+                            vec_width=1,
+                            dtype=fx.Int32,
+                            cache_modifier=SYS,
+                        )
+                    )
+                    + 1,
                 )
             )
 
@@ -132,17 +157,22 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
             lg = lane // 16
 
             wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_wt + fx.Int64(h * (V * L * 2) + ns * (64 * L * 2)), num_records_bytes=64 * L * 2
+                arg_wt + fx.Int64(h * (V * L * 2) + ns * (64 * L * 2)),
+                num_records_bytes=64 * L * 2,
             )
             xr = buffer_ops.create_buffer_resource_from_addr(
-                arg_x + fx.Int64(h * i32_sxh) * 4, num_records_bytes=((i32_m - 1) * i32_sxt + L // 2) * 4
+                arg_x + fx.Int64(h * i32_sxh) * 4,
+                num_records_bytes=((i32_m - 1) * i32_sxt + L // 2) * 4,
             )
 
             def load_x(p):
                 return [
                     Vec(
                         buffer_ops.buffer_load(
-                            xr, (lm + p * 16) * i32_sxt + w * 64 + ks * 16 + lg * 4, vec_width=4, dtype=fx.Int32
+                            xr,
+                            (lm + p * 16) * i32_sxt + w * 64 + ks * 16 + lg * 4,
+                            vec_width=4,
+                            dtype=fx.Int32,
                         )
                     )
                     for ks in range_constexpr(4)
@@ -152,7 +182,10 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                 [
                     Vec(
                         buffer_ops.buffer_load(
-                            wr, (nt * 16 + lm) * (L // 2) + w * 64 + ks * 16 + lg * 4, vec_width=4, dtype=fx.Int32
+                            wr,
+                            (nt * 16 + lm) * (L // 2) + w * 64 + ks * 16 + lg * 4,
+                            vec_width=4,
+                            dtype=fx.Int32,
                         )
                     )
                     for nt in range_constexpr(4)
@@ -177,16 +210,27 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
             lxs = [
                 fx.Float32(
                     _ptr(T.f32, arg_lse, 4)[
-                        ((p * 16 + tx < i32_m) & (tx < 16)).select(p * 16 + tx, fx.Int32(0)) * i32_slt + h * i32_slh
+                        ((p * 16 + tx < i32_m) & (tx < 16)).select(
+                            p * 16 + tx, fx.Int32(0)
+                        )
+                        * i32_slt
+                        + h * i32_slh
                     ]
                 )
                 for p in range_constexpr(m_tiles)
             ]
 
-            dr = buffer_ops.create_buffer_resource_from_addr(dst, num_records_bytes=rows * (WORLD * 256))
-            lr = buffer_ops.create_buffer_resource_from_addr(dst + lse_off, num_records_bytes=rows * (WORLD * 4))
+            dr = buffer_ops.create_buffer_resource_from_addr(
+                dst, num_records_bytes=rows * (WORLD * 256)
+            )
+            lr = buffer_ops.create_buffer_resource_from_addr(
+                dst + lse_off, num_records_bytes=rows * (WORLD * 4)
+            )
             red = fx.logical_divide(
-                fx.make_view(fx.recast_iter(fx.Int32, smem.red.ptr), fx.make_layout(4 * 16 * PADN, 1)),
+                fx.make_view(
+                    fx.recast_iter(fx.Int32, smem.red.ptr),
+                    fx.make_layout(4 * 16 * PADN, 1),
+                ),
                 fx.make_layout(4, 1),
             )
             atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
@@ -201,13 +245,26 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                         acc[nt] = Vec(
                             fx.rocdl.mfma_f32_16x16x32_bf16(
                                 Vec.make_type(4, fx.Float32),
-                                [wv[ks][nt].bitcast(fx.BFloat16), xv[ks].bitcast(fx.BFloat16), acc[nt], 0, 0, 0],
+                                [
+                                    wv[ks][nt].bitcast(fx.BFloat16),
+                                    xv[ks].bitcast(fx.BFloat16),
+                                    acc[nt],
+                                    0,
+                                    0,
+                                    0,
+                                ],
                             )
                         )
                 for nt in range_constexpr(4):
                     rm = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                     rm.store(acc[nt].bitcast(fx.Int32))
-                    fx.copy(atom, rm, fx.slice(red, (None, (w * 16 + lm) * (PADN // 4) + nt * 4 + lg)))
+                    fx.copy(
+                        atom,
+                        rm,
+                        fx.slice(
+                            red, (None, (w * 16 + lm) * (PADN // 4) + nt * 4 + lg)
+                        ),
+                    )
                 fx.gpu.barrier()
                 row = tx // 8
                 c8 = tx % 8
@@ -218,21 +275,36 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                         s4 = None
                         for ww in range_constexpr(4):
                             rm = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            fx.copy(atom, fx.slice(red, (None, (ww * 16 + row) * (PADN // 4) + c8 * 2 + q)), rm)
+                            fx.copy(
+                                atom,
+                                fx.slice(
+                                    red,
+                                    (None, (ww * 16 + row) * (PADN // 4) + c8 * 2 + q),
+                                ),
+                                rm,
+                            )
                             v4 = Vec(rm.load()).bitcast(fx.Float32)
                             s4 = v4 if s4 is None else s4 + v4
                         flat += [s4[0], s4[1], s4[2], s4[3]]
-                    pk = [_pk_bf16(flat[2 * e], flat[2 * e + 1]) for e in range_constexpr(4)]
+                    pk = [
+                        _pk_bf16(flat[2 * e], flat[2 * e + 1])
+                        for e in range_constexpr(4)
+                    ]
                     buffer_ops.buffer_store(
                         Vec.from_elements(pk, fx.Int32),
                         dr,
-                        ((((i32_rank * HPR + j) * 2 + ns) * i32_mmax + t) * 32 + c8 * 4),
+                        (
+                            (((i32_rank * HPR + j) * 2 + ns) * i32_mmax + t) * 32
+                            + c8 * 4
+                        ),
                         cache_modifier=SYS,
                     )
                 if const_expr(p == 0):
                     if ns == 0:
                         end_row = (i32_nseq > 0).select(er, fx.Int32(0x7FFFFFFF))
-                        smem.valid.ptr[tx] = (tx < end_row).select(fx.Int32(1), fx.Int32(0))
+                        smem.valid.ptr[tx] = (tx < end_row).select(
+                            fx.Int32(1), fx.Int32(0)
+                        )
                         fx.gpu.barrier()
                         if live & (l0 == 0):
                             rr = s0
@@ -244,17 +316,28 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                 if ns == 0:
                     lt = p * 16 + tx
                     if (tx < 16) & (lt < i32_m):
-                        bad = (lxs[p] != lxs[p]) | (lxs[p] == fx.Float32(float("inf"))) | (fx.Int32(smem.valid.ptr[lt]) == 0)
+                        bad = (
+                            (lxs[p] != lxs[p])
+                            | (lxs[p] == fx.Float32(float("inf")))
+                            | (fx.Int32(smem.valid.ptr[lt]) == 0)
+                        )
                         buffer_ops.buffer_store(
-                            bad.select(neg_inf, lxs[p]), lr, ((lt * HPR + j) * WORLD + i32_rank), cache_modifier=SYS
+                            bad.select(neg_inf, lxs[p]),
+                            lr,
+                            ((lt * HPR + j) * WORLD + i32_rank),
+                            cache_modifier=SYS,
                         )
                 if const_expr(p + 1 < m_tiles):
                     fx.gpu.barrier()
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             if tx == 0:
-                fr = buffer_ops.create_buffer_resource_from_addr(ctl_dst, num_records_bytes=CTL_BYTES)
-                buffer_ops.buffer_store(seq, fr, FLAG_WORD + i32_rank * PER_SRC + idx, cache_modifier=SYS)
+                fr = buffer_ops.create_buffer_resource_from_addr(
+                    ctl_dst, num_records_bytes=CTL_BYTES
+                )
+                buffer_ops.buffer_store(
+                    seq, fr, FLAG_WORD + i32_rank * PER_SRC + idx, cache_modifier=SYS
+                )
 
         if bid == base:
             seq = read_seq()
@@ -287,26 +370,58 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
             mine = pool_me + fx.Int64(seq & 1) * i64_slot_bytes
             if tx == 0:
                 buffer_ops.buffer_store(seq, ctl, START_WORD + bid, cache_modifier=SYS)
-            dr = buffer_ops.create_buffer_resource_from_addr(mine, num_records_bytes=rows * (WORLD * 256))
-            lr = buffer_ops.create_buffer_resource_from_addr(mine + lse_off, num_records_bytes=rows * (WORLD * 4))
-            outr = buffer_ops.create_buffer_resource_from_addr(arg_out, num_records_bytes=i32_m * (HPR * V * 2))
+            dr = buffer_ops.create_buffer_resource_from_addr(
+                mine, num_records_bytes=rows * (WORLD * 256)
+            )
+            lr = buffer_ops.create_buffer_resource_from_addr(
+                mine + lse_off, num_records_bytes=rows * (WORLD * 4)
+            )
+            outr = buffer_ops.create_buffer_resource_from_addr(
+                arg_out, num_records_bytes=i32_m * (HPR * V * 2)
+            )
             sub = tx % 16
             total = i32_m * HPR
             gvs = []
             if const_expr(gated):
-                gr = buffer_ops.create_buffer_resource_from_addr(arg_gate, num_records_bytes=i32_m * (HPR * V * 2))
+                gr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_gate, num_records_bytes=i32_m * (HPR * V * 2)
+                )
                 for it in range_constexpr(ROWS_PER_WG // 16):
                     row = r0 + it * 16 + tx // 16
-                    gvs.append(Vec(buffer_ops.buffer_load(gr, row * 64 + sub * 4, vec_width=4, dtype=fx.Int32, mask=row < total)))
+                    gvs.append(
+                        Vec(
+                            buffer_ops.buffer_load(
+                                gr,
+                                row * 64 + sub * 4,
+                                vec_width=4,
+                                dtype=fx.Int32,
+                                mask=row < total,
+                            )
+                        )
+                    )
             if tx < 64:
                 lane_ok = tx < WORLD * (PER_SRC // 4)
-                word = FLAG_WORD + (tx // (PER_SRC // 4)) * PER_SRC + (tx % (PER_SRC // 4)) * 4
+                word = (
+                    FLAG_WORD
+                    + (tx // (PER_SRC // 4)) * PER_SRC
+                    + (tx % (PER_SRC // 4)) * 4
+                )
                 word = lane_ok.select(word, fx.Int32(0))
                 fv = _volatile_load_v4(me_ctl + word * 4)
-                pending = lane_ok & (((fv[0] - seq) < 0) | ((fv[1] - seq) < 0) | ((fv[2] - seq) < 0) | ((fv[3] - seq) < 0))
+                pending = lane_ok & (
+                    ((fv[0] - seq) < 0)
+                    | ((fv[1] - seq) < 0)
+                    | ((fv[2] - seq) < 0)
+                    | ((fv[3] - seq) < 0)
+                )
                 while pending:
                     fv = _volatile_load_v4(me_ctl + word * 4)
-                    pending = lane_ok & (((fv[0] - seq) < 0) | ((fv[1] - seq) < 0) | ((fv[2] - seq) < 0) | ((fv[3] - seq) < 0))
+                    pending = lane_ok & (
+                        ((fv[0] - seq) < 0)
+                        | ((fv[1] - seq) < 0)
+                        | ((fv[2] - seq) < 0)
+                        | ((fv[3] - seq) < 0)
+                    )
             fx.gpu.barrier()
             loads = []
             for it in range_constexpr(ROWS_PER_WG // 16):
@@ -318,7 +433,10 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                     Vec(
                         buffer_ops.buffer_load(
                             dr,
-                            ((((s_ * HPR + rj) * 2 + sub // 8) * i32_mmax + rt) * 32 + (sub % 8) * 4),
+                            (
+                                (((s_ * HPR + rj) * 2 + sub // 8) * i32_mmax + rt) * 32
+                                + (sub % 8) * 4
+                            ),
                             vec_width=4,
                             dtype=fx.Int32,
                             mask=ok,
@@ -328,7 +446,16 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                     for s_ in range_constexpr(WORLD)
                 ]
                 l4 = [
-                    Vec(buffer_ops.buffer_load(lr, row * WORLD + 4 * q, vec_width=4, dtype=fx.Float32, mask=ok, cache_modifier=SYS))
+                    Vec(
+                        buffer_ops.buffer_load(
+                            lr,
+                            row * WORLD + 4 * q,
+                            vec_width=4,
+                            dtype=fx.Float32,
+                            mask=ok,
+                            cache_modifier=SYS,
+                        )
+                    )
                     for q in range_constexpr(2)
                 ]
                 ls = [fx.Float32(l4[s_ // 4][s_ % 4]) for s_ in range_constexpr(WORLD)]
@@ -339,7 +466,10 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                     m = (ls[s_] > m).select(ls[s_], m)
                 m = (m == neg_inf).select(fx.Float32(0.0), m)
                 scale = fx.Float32(LOG2E if base_e else 1.0)
-                es = [fx.Float32(fx.math.exp2((ls[s_] - m) * scale)) for s_ in range_constexpr(WORLD)]
+                es = [
+                    fx.Float32(fx.math.exp2((ls[s_] - m) * scale))
+                    for s_ in range_constexpr(WORLD)
+                ]
                 den = es[0]
                 for s_ in range_constexpr(1, WORLD):
                     den = den + es[s_]
@@ -352,20 +482,35 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
                         d = fx.Int32(vs[s_][k])
                         lo = (d << 16).bitcast(fx.Float32)
                         hi = (d & fx.Int32(-65536)).bitcast(fx.Float32)
-                        acc[2 * k] = acc[2 * k] + (ws == 0.0).select(fx.Float32(0.0), lo * ws)
-                        acc[2 * k + 1] = acc[2 * k + 1] + (ws == 0.0).select(fx.Float32(0.0), hi * ws)
+                        acc[2 * k] = acc[2 * k] + (ws == 0.0).select(
+                            fx.Float32(0.0), lo * ws
+                        )
+                        acc[2 * k + 1] = acc[2 * k + 1] + (ws == 0.0).select(
+                            fx.Float32(0.0), hi * ws
+                        )
                 pk = [_pk_bf16(acc[2 * k], acc[2 * k + 1]) for k in range_constexpr(4)]
                 if const_expr(gated):
                     gated_pk = []
                     for k in range_constexpr(4):
                         a, g = fx.Int32(pk[k]), fx.Int32(gv[k])
                         outs = []
-                        for x, y in (((a << 16), (g << 16)), ((a & fx.Int32(-65536)), (g & fx.Int32(-65536)))):
+                        for x, y in (
+                            ((a << 16), (g << 16)),
+                            ((a & fx.Int32(-65536)), (g & fx.Int32(-65536))),
+                        ):
                             xf, yf = x.bitcast(fx.Float32), y.bitcast(fx.Float32)
-                            outs.append(xf * (fx.Float32(1.0) / (fx.Float32(1.0) + fx.math.exp(-yf))))
+                            outs.append(
+                                xf
+                                * (
+                                    fx.Float32(1.0)
+                                    / (fx.Float32(1.0) + fx.math.exp(-yf))
+                                )
+                            )
                         gated_pk.append(_pk_bf16(outs[0], outs[1]))
                     pk = gated_pk
-                buffer_ops.buffer_store(Vec.from_elements(pk, fx.Int32), outr, row * 64 + sub * 4, mask=ok)
+                buffer_ops.buffer_store(
+                    Vec.from_elements(pk, fx.Int32), outr, row * 64 + sub * 4, mask=ok
+                )
 
     @flyc.jit
     def launch(
@@ -389,8 +534,23 @@ def compile_combine(m_tiles: int, base_e: bool, gated: bool = False):
         stream: fx.Stream,
     ):
         kernel(
-            arg_x, i32_sxt, i32_sxh, arg_lse, i32_slt, i32_slh, arg_wt, arg_seq, arg_qsl, i32_nseq, arg_out,
-            arg_gate, arg_tab, i32_m, i32_rank, i32_mmax, i64_slot_bytes,
+            arg_x,
+            i32_sxt,
+            i32_sxh,
+            arg_lse,
+            i32_slt,
+            i32_slh,
+            arg_wt,
+            arg_seq,
+            arg_qsl,
+            i32_nseq,
+            arg_out,
+            arg_gate,
+            arg_tab,
+            i32_m,
+            i32_rank,
+            i32_mmax,
+            i64_slot_bytes,
         ).launch(grid=(base + 1, 1, 1), block=(NT, 1, 1), stream=stream)
 
     launch.kernel_name = name

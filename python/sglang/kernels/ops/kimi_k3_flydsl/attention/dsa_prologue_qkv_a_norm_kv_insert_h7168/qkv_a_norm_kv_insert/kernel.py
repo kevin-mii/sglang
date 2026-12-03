@@ -14,7 +14,6 @@ own, or padding) writes no cache byte; the norm outputs are written for every ro
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
@@ -22,8 +21,21 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+
+from ..common import (
+    PRELOAD_HINTS,
+    bf16x8,
+    f32,
+    maxnum,
+    pk_bf16,
+    pow2_exponent,
+    pow2_pair,
+    row_max,
+    tree_absmax,
+)
+from ..common import wave_allsum as wave_allsum_replicated
 from ..index_key import key_load, key_store, ld16
-from ..common import PRELOAD_HINTS, bf16x8, f32, maxnum, pk_bf16, pow2_exponent, pow2_pair, row_max, tree_absmax, wave_allsum as wave_allsum_replicated
 
 Q = 1536
 KV = 512
@@ -68,7 +80,11 @@ def _dot2_bf16(a, b, acc):
 
 
 def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
-    name = "dsa_qkv_a_norm_kv_insert_h7168" + ("" if insert else "_noinsert") + ("_index" if index else "")
+    name = (
+        "dsa_qkv_a_norm_kv_insert_h7168"
+        + ("" if insert else "_noinsert")
+        + ("_index" if index else "")
+    )
     nthreads = NT + (128 if index else 0)
 
     @flyc.kernel(name=name, known_block_size=[nthreads, 1, 1])
@@ -101,7 +117,8 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
         if wave < 4:
             is_kv = wave == 3
             xr = buffer_ops.create_buffer_resource_from_addr(
-                arg_x + fx.Int64(row) * fx.Int64(i32_row_st * 2), num_records_bytes=ROW * 2
+                arg_x + fx.Int64(row) * fx.Int64(i32_row_st * 2),
+                num_records_bytes=ROW * 2,
             )
             wr = buffer_ops.create_buffer_resource_from_addr(
                 is_kv.select(arg_kw, arg_qw), num_records_bytes=Q * 2
@@ -111,16 +128,25 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
                     arg_slot, num_records_bytes=fx.Int64(i32_nsl) * 8
                 )
                 slot = fx.Int32(
-                    buffer_ops.buffer_load(sl_r, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True)
+                    buffer_ops.buffer_load(
+                        sl_r, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True
+                    )
                 )
                 pe = buffer_ops.buffer_load(
-                    xr, (Q + KV) // 2 + lane * 4, vec_width=4, dtype=fx.Int32, mask=is_kv & (lane < 8)
+                    xr,
+                    (Q + KV) // 2 + lane * 4,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                    mask=is_kv & (lane < 8),
                 )
             u = [
                 Vec(
                     buffer_ops.buffer_load(
                         xr,
-                        (is_kv.select(fx.Int32(Q // 8 + 0), fx.Int32(64 * i)) + lane) * 4 if i == 0 else (64 * i + lane) * 4,
+                        (is_kv.select(fx.Int32(Q // 8 + 0), fx.Int32(64 * i)) + lane)
+                        * 4
+                        if i == 0
+                        else (64 * i + lane) * 4,
                         vec_width=4,
                         dtype=fx.Int32,
                         mask=None if i == 0 else wave < 3,
@@ -128,28 +154,47 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
                 )
                 for i in range_constexpr(3)
             ]
-            wv = Vec(buffer_ops.buffer_load(wr, is_kv.select(lane, wave * 64 + lane) * 4, vec_width=4, dtype=fx.Int32))
+            wv = Vec(
+                buffer_ops.buffer_load(
+                    wr,
+                    is_kv.select(lane, wave * 64 + lane) * 4,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                )
+            )
             acc = fx.Float32(0.0)
             for i in range_constexpr(3):
                 for j in range_constexpr(4):
                     acc = _dot2_bf16(u[i][j], u[i][j], acc)
             ss = wave_allsum_replicated(acc)
             inv_n = is_kv.select(fx.Float32(1.0 / KV), fx.Float32(1.0 / Q))
-            rr = fx.Float32(fx.rocdl.rsq(T.f32, fx.as_ir_value(ss * inv_n + i32_eps.bitcast(fx.Float32))))
+            rr = fx.Float32(
+                fx.rocdl.rsq(
+                    T.f32, fx.as_ir_value(ss * inv_n + i32_eps.bitcast(fx.Float32))
+                )
+            )
             sel1, sel2 = wave == 1, wave == 2
             xv = bf16x8(
                 Vec.from_elements(
-                    [sel1.select(u[1][j], sel2.select(u[2][j], u[0][j])) for j in range_constexpr(4)], fx.Int32
+                    [
+                        sel1.select(u[1][j], sel2.select(u[2][j], u[0][j]))
+                        for j in range_constexpr(4)
+                    ],
+                    fx.Int32,
                 )
             )
             y = [(xv[j] * rr) * w_ for j, w_ in enumerate(bf16x8(wv))]
             packed = [pk_bf16(y[2 * j], y[2 * j + 1]) for j in range_constexpr(4)]
             out = buffer_ops.create_buffer_resource_from_addr(
-                is_kv.select(arg_kv + fx.Int64(row) * (KV * 2), arg_q + fx.Int64(row) * (Q * 2)),
+                is_kv.select(
+                    arg_kv + fx.Int64(row) * (KV * 2), arg_q + fx.Int64(row) * (Q * 2)
+                ),
                 num_records_bytes=Q * 2,
             )
             buffer_ops.buffer_store(
-                Vec.from_elements(packed, fx.Int32), out, is_kv.select(lane, wave * 64 + lane) * 4
+                Vec.from_elements(packed, fx.Int32),
+                out,
+                is_kv.select(lane, wave * 64 + lane) * 4,
             )
             if const_expr(insert):
                 yb = bf16x8(Vec.from_elements(packed, fx.Int32))
@@ -157,18 +202,30 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
                 s = maxnum(amax * f32(0x3B124925), f32(0x38D1B717))  # 1/448, 1e-4
                 scale, rescale = pow2_pair(pow2_exponent(s))
                 q8 = [v * rescale for v in yb]
-                lo = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q8[0], q8[1], False), q8[2], q8[3], True)
-                hi = _cvt_pk_fp8(_cvt_pk_fp8(fx.Int32(0), q8[4], q8[5], False), q8[6], q8[7], True)
+                lo = _cvt_pk_fp8(
+                    _cvt_pk_fp8(fx.Int32(0), q8[0], q8[1], False), q8[2], q8[3], True
+                )
+                hi = _cvt_pk_fp8(
+                    _cvt_pk_fp8(fx.Int32(0), q8[4], q8[5], False), q8[6], q8[7], True
+                )
                 ok = (slot >= 0) & (row < i32_nsl) & is_kv
                 rec = (
                     arg_cache
                     + fx.Int64(slot // 64) * i64_page_b
                     + fx.Int64((slot % 64) * i32_tok_b)
                 )
-                cr = buffer_ops.create_buffer_resource_from_addr(rec, num_records_bytes=RECORD)
-                buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), cr, lane * 2, mask=ok)
-                buffer_ops.buffer_store(scale, cr, KV // 4 + lane // 16, mask=ok & ((lane % 16) == 0))
-                buffer_ops.buffer_store(pe, cr, (KV + 16) // 4 + lane * 4, mask=ok & (lane < 8))
+                cr = buffer_ops.create_buffer_resource_from_addr(
+                    rec, num_records_bytes=RECORD
+                )
+                buffer_ops.buffer_store(
+                    Vec.from_elements([lo, hi], fx.Int32), cr, lane * 2, mask=ok
+                )
+                buffer_ops.buffer_store(
+                    scale, cr, KV // 4 + lane // 16, mask=ok & ((lane % 16) == 0)
+                )
+                buffer_ops.buffer_store(
+                    pe, cr, (KV + 16) // 4 + lane * 4, mask=ok & (lane < 8)
+                )
 
         if const_expr(index):
             if wave == 4:
@@ -176,27 +233,44 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
                     arg_islot, num_records_bytes=fx.Int64(i32_nisl) * 8
                 )
                 islot = fx.Int32(
-                    buffer_ops.buffer_load(isl_r, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True)
+                    buffer_ops.buffer_load(
+                        isl_r, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True
+                    )
                 )
                 kr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_x + fx.Int64(row) * fx.Int64(i32_row_st * 2) + ROW * 2, num_records_bytes=D * 2
+                    arg_x + fx.Int64(row) * fx.Int64(i32_row_st * 2) + ROW * 2,
+                    num_records_bytes=D * 2,
                 )
-                lw = buffer_ops.create_buffer_resource_from_addr(arg_lw, num_records_bytes=D * 2)
-                lb = buffer_ops.create_buffer_resource_from_addr(arg_lb, num_records_bytes=D * 2)
+                lw = buffer_ops.create_buffer_resource_from_addr(
+                    arg_lw, num_records_bytes=D * 2
+                )
+                lb = buffer_ops.create_buffer_resource_from_addr(
+                    arg_lb, num_records_bytes=D * 2
+                )
                 key_store(
-                    lane, key_load(lane, kr, lw, lb), i32_eps.bitcast(fx.Float32), islot,
-                    (islot >= 0) & (row < i32_nisl), arg_icache, i64_ipage_b,
+                    lane,
+                    key_load(lane, kr, lw, lb),
+                    i32_eps.bitcast(fx.Float32),
+                    islot,
+                    (islot >= 0) & (row < i32_nisl),
+                    arg_icache,
+                    i64_ipage_b,
                 )
             if wave == 5:
                 if lane < 32:
                     wr2 = buffer_ops.create_buffer_resource_from_addr(
-                        arg_x + fx.Int64(row) * fx.Int64(i32_row_st * 2) + (ROW + D) * 2, num_records_bytes=HEADS * 2
+                        arg_x
+                        + fx.Int64(row) * fx.Int64(i32_row_st * 2)
+                        + (ROW + D) * 2,
+                        num_records_bytes=HEADS * 2,
                     )
                     wv2 = (ld16(wr2, lane) << 16).bitcast(fx.Float32)
                     wo = buffer_ops.create_buffer_resource_from_addr(
                         arg_wo, num_records_bytes=fx.Int64(i32_n) * (HEADS * 4)
                     )
-                    buffer_ops.buffer_store(wv2 * i32_wscale.bitcast(fx.Float32), wo, row * HEADS + lane)
+                    buffer_ops.buffer_store(
+                        wv2 * i32_wscale.bitcast(fx.Float32), wo, row * HEADS + lane
+                    )
 
     @flyc.jit
     def launch(
@@ -224,9 +298,27 @@ def compile_qkv_a_norm_kv_insert(insert: bool, index: bool = False):
         stream: fx.Stream,
     ):
         kernel(
-            i32_n, i32_nsl, i32_row_st, i32_tok_b, i32_eps, i64_page_b,
-            arg_x, arg_qw, arg_kw, arg_q, arg_kv, arg_cache, arg_slot,
-            i32_wscale, i32_nisl, i64_ipage_b, arg_lw, arg_lb, arg_icache, arg_islot, arg_wo,
+            i32_n,
+            i32_nsl,
+            i32_row_st,
+            i32_tok_b,
+            i32_eps,
+            i64_page_b,
+            arg_x,
+            arg_qw,
+            arg_kw,
+            arg_q,
+            arg_kv,
+            arg_cache,
+            arg_slot,
+            i32_wscale,
+            i32_nisl,
+            i64_ipage_b,
+            arg_lw,
+            arg_lb,
+            arg_icache,
+            arg_islot,
+            arg_wo,
         ).launch(grid=(i32_n, 1, 1), block=(nthreads, 1, 1), stream=stream)
 
     launch.kernel_name = name

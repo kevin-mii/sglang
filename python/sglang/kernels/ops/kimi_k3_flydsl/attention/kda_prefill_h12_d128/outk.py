@@ -53,8 +53,23 @@ def _rsqrt(x):
 
 
 @ASTRewriter.transform
-def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, i32_ostride, arg_gate, i32_gstride, arg_w, f32_eps,
-             arg_flags=None):
+def out_body(
+    lds_base,
+    cid,
+    h,
+    w_f32,
+    arg_ws,
+    i32_nc,
+    arg_sb,
+    arg_tab,
+    arg_out,
+    i32_ostride,
+    arg_gate,
+    i32_gstride,
+    arg_w,
+    f32_eps,
+    arg_flags=None,
+):
     """One workgroup's work: the output tile of chunk ``cid`` and head ``h``; with ``arg_flags`` it waits for the walk's state record."""
     tx = fx.thread_idx.x
     lane = tx % 64
@@ -62,16 +77,31 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
     l16 = lane % 16
     qg = lane // 16
     if const_expr(arg_flags is not None):
-        f_r = buffer_ops.create_buffer_resource_from_addr(arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0))
-        f2 = NH * i32_nc * WALK_GROUPS * FLAG_STRIDE + ((h * i32_nc + cid) * WALK_GROUPS) * FLAG_STRIDE
+        f_r = buffer_ops.create_buffer_resource_from_addr(
+            arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0)
+        )
+        f2 = (
+            NH * i32_nc * WALK_GROUPS * FLAG_STRIDE
+            + ((h * i32_nc + cid) * WALK_GROUPS) * FLAG_STRIDE
+        )
         if wave == 0:
             for g_ in range_constexpr(WALK_GROUPS):
-                spin_until(f_r, f2 + g_ * FLAG_STRIDE, tx >= 0, flag_ready(f_r, f2 + g_ * FLAG_STRIDE, tx >= 0), 8)
+                spin_until(
+                    f_r,
+                    f2 + g_ * FLAG_STRIDE,
+                    tx >= 0,
+                    flag_ready(f_r, f2 + g_ * FLAG_STRIDE, tx >= 0),
+                    8,
+                )
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         barrier()
         if tx < WALK_GROUPS:
-            buffer_ops.buffer_store(fx.Int32(0), f_r, f2 + tx * FLAG_STRIDE, cache_modifier=SC1)
-    tab_r = buffer_ops.create_buffer_resource_from_addr(arg_tab, num_records_bytes=fx.Int32(0x7FFFFFF0))
+            buffer_ops.buffer_store(
+                fx.Int32(0), f_r, f2 + tx * FLAG_STRIDE, cache_modifier=SC1
+            )
+    tab_r = buffer_ops.create_buffer_resource_from_addr(
+        arg_tab, num_records_bytes=fx.Int32(0x7FFFFFF0)
+    )
     row = Vec(buffer_ops.buffer_load(tab_r, cid * 4, vec_width=4, is_scalar=True))
     bos, tn, t0 = fx.Int32(row[0]), fx.Int32(row[1]), fx.Int32(row[2])
     rows = fx.min(fx.Int32(64), tn - t0)
@@ -81,18 +111,50 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
     qgf = {}
     for ks in range_constexpr(4):
         for nt in range_constexpr(4):
-            qgf[(nt, ks)] = Vec(buffer_ops.buffer_load(rs, (RECORD_QG + (nt * 4 + ks) * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32))
+            qgf[(nt, ks)] = Vec(
+                buffer_ops.buffer_load(
+                    rs,
+                    (RECORD_QG + (nt * 4 + ks) * 1024) // 4 + lane * 4,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                )
+            )
     aqf = {}
     for ksp in range_constexpr(2):
         for nt in range_constexpr(2 * ksp, 4):
-            aqf[(nt, ksp)] = Vec(buffer_ops.buffer_load(rs, (RECORD_AQK + (nt * 2 + ksp) * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32))
+            aqf[(nt, ksp)] = Vec(
+                buffer_ops.buffer_load(
+                    rs,
+                    (RECORD_AQK + (nt * 2 + ksp) * 1024) // 4 + lane * 4,
+                    vec_width=4,
+                    dtype=fx.Int32,
+                )
+            )
     sfv, vnv = [], []
     for vt in range_constexpr(2):
         vs = 2 * wave + vt
         sr = _fp(sbase + (SREC_S + vs * 4096), 4096)
-        sfv.append([Vec(buffer_ops.buffer_load(sr, (ks * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32)) for ks in range_constexpr(4)])
+        sfv.append(
+            [
+                Vec(
+                    buffer_ops.buffer_load(
+                        sr, (ks * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32
+                    )
+                )
+                for ks in range_constexpr(4)
+            ]
+        )
         vr = _fp(sbase + (SREC_VN + vs * 2048), 2048)
-        vnv.append([Vec(buffer_ops.buffer_load(vr, (ksp * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32)) for ksp in range_constexpr(2)])
+        vnv.append(
+            [
+                Vec(
+                    buffer_ops.buffer_load(
+                        vr, (ksp * 1024) // 4 + lane * 4, vec_width=4, dtype=fx.Int32
+                    )
+                )
+                for ksp in range_constexpr(2)
+            ]
+        )
     gr = _fp(arg_gate + fx.Int64(tok0) * (i32_gstride * 2), rows * (i32_gstride * 2))
     out_r = _fp(arg_out + fx.Int64(tok0) * (i32_ostride * 2), rows * (i32_ostride * 2))
     w_r = _fp(arg_w, D * (4 if w_f32 else 2))
@@ -100,15 +162,41 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
     for vt in range_constexpr(2):
         vs = 2 * wave + vt
         col = 16 * vs + 4 * qg
-        gate.append([Vec(buffer_ops.buffer_load(gr, ((16 * nt + l16) * i32_gstride + h * D + col) // 2, vec_width=2, dtype=fx.Int32))
-                     for nt in range_constexpr(4)])
+        gate.append(
+            [
+                Vec(
+                    buffer_ops.buffer_load(
+                        gr,
+                        ((16 * nt + l16) * i32_gstride + h * D + col) // 2,
+                        vec_width=2,
+                        dtype=fx.Int32,
+                    )
+                )
+                for nt in range_constexpr(4)
+            ]
+        )
         if const_expr(w_f32):
-            wt.append(Vec(buffer_ops.buffer_load(w_r, col, vec_width=4, dtype=fx.Float32)))
+            wt.append(
+                Vec(buffer_ops.buffer_load(w_r, col, vec_width=4, dtype=fx.Float32))
+            )
         else:
             w2 = Vec(buffer_ops.buffer_load(w_r, col // 2, vec_width=2, dtype=fx.Int32))
-            wt.append(Vec.from_elements([bf16x2_lo(w2[0]), bf16x2_hi(w2[0]), bf16x2_lo(w2[1]), bf16x2_hi(w2[1])], fx.Float32))
+            wt.append(
+                Vec.from_elements(
+                    [
+                        bf16x2_lo(w2[0]),
+                        bf16x2_hi(w2[0]),
+                        bf16x2_lo(w2[1]),
+                        bf16x2_hi(w2[1]),
+                    ],
+                    fx.Float32,
+                )
+            )
 
-    ob = [[Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(4)] for _ in range_constexpr(2)]
+    ob = [
+        [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(4)]
+        for _ in range_constexpr(2)
+    ]
     for ks in range_constexpr(4):
         for nt in range_constexpr(4):
             for vt in range_constexpr(2):
@@ -142,19 +230,39 @@ def out_body(lds_base, cid, h, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, 
     for nt in range_constexpr(4):
         tot = fx.Float32(0.0)
         for g in range_constexpr(16):
-            tot = tot + fx.Float32(llvm.load(T.f32, lds_ptr(lds_base + (g * 64 + nt * 16 + l16) * 4), alignment=4))
+            tot = tot + fx.Float32(
+                llvm.load(
+                    T.f32, lds_ptr(lds_base + (g * 64 + nt * 16 + l16) * 4), alignment=4
+                )
+            )
         rstd.append(_rsqrt(tot * (1.0 / D) + f32_eps))
     for vt in range_constexpr(2):
         vs = 2 * wave + vt
         for nt in range_constexpr(4):
-            ov = [bf16x2_lo(ow[vt][nt][0]), bf16x2_hi(ow[vt][nt][0]), bf16x2_lo(ow[vt][nt][1]), bf16x2_hi(ow[vt][nt][1])]
-            g4 = [bf16x2_lo(gate[vt][nt][0]), bf16x2_hi(gate[vt][nt][0]), bf16x2_lo(gate[vt][nt][1]), bf16x2_hi(gate[vt][nt][1])]
+            ov = [
+                bf16x2_lo(ow[vt][nt][0]),
+                bf16x2_hi(ow[vt][nt][0]),
+                bf16x2_lo(ow[vt][nt][1]),
+                bf16x2_hi(ow[vt][nt][1]),
+            ]
+            g4 = [
+                bf16x2_lo(gate[vt][nt][0]),
+                bf16x2_hi(gate[vt][nt][0]),
+                bf16x2_lo(gate[vt][nt][1]),
+                bf16x2_hi(gate[vt][nt][1]),
+            ]
             y = []
             for e in range_constexpr(4):
                 sig = _rcp(fx.Float32(1.0) + _exp2(g4[e] * (-LOG2E)))
                 y.append(ov[e] * rstd[nt] * wt[vt][e] * sig)
-            words = Vec.from_elements([pk_bf16(y[0], y[1]), pk_bf16(y[2], y[3])], fx.Int32)
-            buffer_ops.buffer_store(words, out_r, ((16 * nt + l16) * i32_ostride + h * D + 16 * vs + 4 * qg) // 2)
+            words = Vec.from_elements(
+                [pk_bf16(y[0], y[1]), pk_bf16(y[2], y[3])], fx.Int32
+            )
+            buffer_ops.buffer_store(
+                words,
+                out_r,
+                ((16 * nt + l16) * i32_ostride + h * D + 16 * vs + 4 * qg) // 2,
+            )
 
 
 @launcher
@@ -178,10 +286,35 @@ def compile_out(w_f32: bool):
         arg_w: fx.Int64,
         f32_eps: fx.Float32,
     ):
-        touch_args(arg_ws, i32_nc, arg_sb, arg_tab, arg_out, i32_ostride, arg_gate, i32_gstride, arg_w, f32_eps)
+        touch_args(
+            arg_ws,
+            i32_nc,
+            arg_sb,
+            arg_tab,
+            arg_out,
+            i32_ostride,
+            arg_gate,
+            i32_gstride,
+            arg_w,
+            f32_eps,
+        )
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        out_body(fx.Int32(fx.ptrtoint(smem.buf.ptr)), fx.Int32(fx.block_idx.x), fx.Int32(fx.block_idx.y), w_f32, arg_ws, i32_nc, arg_sb,
-                 arg_tab, arg_out, i32_ostride, arg_gate, i32_gstride, arg_w, f32_eps)
+        out_body(
+            fx.Int32(fx.ptrtoint(smem.buf.ptr)),
+            fx.Int32(fx.block_idx.x),
+            fx.Int32(fx.block_idx.y),
+            w_f32,
+            arg_ws,
+            i32_nc,
+            arg_sb,
+            arg_tab,
+            arg_out,
+            i32_ostride,
+            arg_gate,
+            i32_gstride,
+            arg_w,
+            f32_eps,
+        )
 
     @flyc.jit
     def launch(
@@ -197,7 +330,17 @@ def compile_out(w_f32: bool):
         f32_eps: fx.Float32,
         stream: fx.Stream,
     ):
-        kernel(arg_ws, i32_nc, arg_sb, arg_tab, arg_out, i32_ostride, arg_gate, i32_gstride, arg_w, f32_eps).launch(
-            grid=(i32_nc, NH, 1), block=(256, 1, 1), stream=stream)
+        kernel(
+            arg_ws,
+            i32_nc,
+            arg_sb,
+            arg_tab,
+            arg_out,
+            i32_ostride,
+            arg_gate,
+            i32_gstride,
+            arg_w,
+            f32_eps,
+        ).launch(grid=(i32_nc, NH, 1), block=(256, 1, 1), stream=stream)
 
     return launch

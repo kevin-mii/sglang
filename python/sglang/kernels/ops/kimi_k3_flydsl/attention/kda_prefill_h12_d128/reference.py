@@ -50,18 +50,23 @@ update and of the ``Aqk`` product); the output pass computes ``O = qg S^T + Aqk 
 which is the reference's ``chunk_reference`` with the same bf16 operands.
 """
 
-import math
-
 import torch
 
 NH = 12
 D = 128
 LP = NH * D
 BT = 64
-SCALE = D ** -0.5
+SCALE = D**-0.5
 EPS_QK = 1e-6
 RCP_LN2 = 1.4426950408889634
-RECORD_W, RECORD_QG, RECORD_KGT, RECORD_AQK, RECORD_DEC, RECORD_U = 0, 16384, 32768, 49152, 57344, 58368
+RECORD_W, RECORD_QG, RECORD_KGT, RECORD_AQK, RECORD_DEC, RECORD_U = (
+    0,
+    16384,
+    32768,
+    49152,
+    57344,
+    58368,
+)
 RECORD_BYTES = 74752
 
 
@@ -72,7 +77,9 @@ def _f(x):
 def pack_frag(t, rows, cols):
     """[..., rows, cols] -> [..., rows // 16, cols // 32, 64, 8] (bf16 fragment-major tile)."""
     lead = t.shape[:-2]
-    x = t.reshape(*lead, rows // 16, 16, cols // 32, 2, 4, 4)  # (mt, i, ks, s/4, q, s%4)
+    x = t.reshape(
+        *lead, rows // 16, 16, cols // 32, 2, 4, 4
+    )  # (mt, i, ks, s/4, q, s%4)
     n = len(lead)
     x = x.permute(*range(n), n, n + 2, n + 4, n + 1, n + 3, n + 5)
     return x.reshape(*lead, rows // 16, cols // 32, 64, 8).contiguous()
@@ -81,8 +88,12 @@ def pack_frag(t, rows, cols):
 def unpack_frag(x, rows, cols):
     lead = x.shape[:-4]
     n = len(lead)
-    y = x.reshape(*lead, rows // 16, cols // 32, 4, 16, 2, 4)  # (mt, ks, q, i, s/4, s%4)
-    y = y.permute(*range(n), n, n + 3, n + 1, n + 4, n + 2, n + 5)  # (mt, i, ks, s/4, q, s%4)
+    y = x.reshape(
+        *lead, rows // 16, cols // 32, 4, 16, 2, 4
+    )  # (mt, ks, q, i, s/4, s%4)
+    y = y.permute(
+        *range(n), n, n + 3, n + 1, n + 4, n + 2, n + 5
+    )  # (mt, i, ks, s/4, q, s%4)
     return y.reshape(*lead, rows, cols).contiguous()
 
 
@@ -117,10 +128,14 @@ def chunk_table(cu_seqlens):
     return rows, offs
 
 
-def conv_reference(mixed, conv_weight, conv_state, state_indices, has_initial_state, cu_seqlens):
+def conv_reference(
+    mixed, conv_weight, conv_state, state_indices, has_initial_state, cu_seqlens
+):
     """(conv outputs [T, 4608] bf16, new conv_state values [N, 4608, 3] bf16 of each sequence's slot)."""
     T = mixed.shape[0]
-    wt = _f(conv_weight).reshape(3, 4, LP).permute(1, 0, 2).reshape(4, 3 * LP)  # [tap, channel]
+    wt = (
+        _f(conv_weight).reshape(3, 4, LP).permute(1, 0, 2).reshape(4, 3 * LP)
+    )  # [tap, channel]
     out = torch.empty(T, 3 * LP, dtype=torch.bfloat16, device=mixed.device)
     new_state = []
     cu = cu_seqlens.tolist()
@@ -133,7 +148,7 @@ def conv_reference(mixed, conv_weight, conv_state, state_indices, has_initial_st
         else:
             hist = torch.zeros(3, 3 * LP, device=mixed.device)
         xe = torch.cat([hist, x], 0)  # [3 + ln, channel]
-        acc = sum(xe[tp:tp + ln] * wt[tp] for tp in range(4))
+        acc = sum(xe[tp : tp + ln] * wt[tp] for tp in range(4))
         out[t0:t1] = (acc * torch.sigmoid(acc)).bfloat16()
         new_state.append(xe[-3:].t().bfloat16())
     return out, torch.stack(new_state) if new_state else None
@@ -142,10 +157,14 @@ def conv_reference(mixed, conv_weight, conv_state, state_indices, has_initial_st
 def gate_reference(raw_g, A_log, dt_bias, lower_bound):
     """Natural-log gate [T, 12, 128] fp32."""
     a = _f(A_log).exp().view(1, NH, 1)
-    return lower_bound * torch.sigmoid(a * (_f(raw_g).view(-1, NH, D) + _f(dt_bias).view(1, NH, D)))
+    return lower_bound * torch.sigmoid(
+        a * (_f(raw_g).view(-1, NH, D) + _f(dt_bias).view(1, NH, D))
+    )
 
 
-def prologue_reference(q, k, v, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, cu_seqlens):
+def prologue_reference(
+    q, k, v, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, cu_seqlens
+):
     """Chunk operands, fp32, padded to 64 rows: a dict of [Nc, H, ...] tensors (qg, nw = -w, u, kg, aqk, decay, g)."""
     dev = q.device
     glog = gate_reference(raw_g, A_log, dt_bias, lower_bound)
@@ -153,26 +172,44 @@ def prologue_reference(q, k, v, raw_g, beta_logit, A_log, dt_bias, lower_bound, 
     table, _ = chunk_table(cu_seqlens)
     nc = len(table)
     z = lambda *s: torch.zeros(nc, NH, *s, device=dev)
-    qg, nw, u, kgt, aqk, dec, gg = z(BT, D), z(BT, D), z(BT, D), z(D, BT), z(BT, BT), z(D), z(BT, D)
+    qg, nw, u, kgt, aqk, dec, gg = (
+        z(BT, D),
+        z(BT, D),
+        z(BT, D),
+        z(D, BT),
+        z(BT, BT),
+        z(D),
+        z(BT, D),
+    )
     tri = torch.tril(torch.ones(BT, BT, device=dev), -1)
     eye = torch.eye(BT, device=dev, dtype=torch.float64)
     for ci, (_, _, t0, n) in enumerate(table):
-        qc, kc, vc = (_f(x[t0:t0 + n]).view(n, NH, D).transpose(0, 1) for x in (q, k, v))  # [H, n, D]
+        qc, kc, vc = (
+            _f(x[t0 : t0 + n]).view(n, NH, D).transpose(0, 1) for x in (q, k, v)
+        )  # [H, n, D]
         qn = qc * torch.rsqrt((qc * qc).sum(-1, keepdim=True) + EPS_QK)
         kn = kc * torch.rsqrt((kc * kc).sum(-1, keepdim=True) + EPS_QK)
-        g = torch.cumsum(glog[t0:t0 + n].transpose(0, 1), dim=1) * RCP_LN2  # [H, n, D]
-        b = beta[t0:t0 + n].t()  # [H, n]
-        mask = torch.tril(torch.ones(n, n, device=dev, dtype=torch.bool))[None, :, :, None]
-        dg = torch.exp2(torch.where(mask, g[:, :, None, :] - g[:, None, :, :], float("-inf")))  # [H, i, j, D], j <= i
+        g = (
+            torch.cumsum(glog[t0 : t0 + n].transpose(0, 1), dim=1) * RCP_LN2
+        )  # [H, n, D]
+        b = beta[t0 : t0 + n].t()  # [H, n]
+        mask = torch.tril(torch.ones(n, n, device=dev, dtype=torch.bool))[
+            None, :, :, None
+        ]
+        dg = torch.exp2(
+            torch.where(mask, g[:, :, None, :] - g[:, None, :, :], float("-inf"))
+        )  # [H, i, j, D], j <= i
         akk = torch.einsum("hid,hjd,hijd->hij", kn, kn, dg) * b[:, :, None]
         akk = akk * torch.tril(torch.ones(n, n, device=dev), -1)
         inv = torch.linalg.solve_triangular(
-            (torch.eye(n, device=dev, dtype=torch.float64) + akk.double()), torch.eye(n, device=dev, dtype=torch.float64).expand(NH, n, n), upper=False
+            (torch.eye(n, device=dev, dtype=torch.float64) + akk.double()),
+            torch.eye(n, device=dev, dtype=torch.float64).expand(NH, n, n),
+            upper=False,
         ).float()
         eg = torch.exp2(g)
         w = inv @ (b[:, :, None] * kn * eg)
         uu = inv @ (b[:, :, None] * vc)
-        kgc = kn * torch.exp2(g[:, n - 1:n, :] - g)
+        kgc = kn * torch.exp2(g[:, n - 1 : n, :] - g)
         aq = scale * torch.einsum("hid,hjd,hijd->hij", qn, kn, dg)
         aq = aq * torch.tril(torch.ones(n, n, device=dev))
         qgc = scale * qn * eg
@@ -204,21 +241,48 @@ def pack_record(ws):
     p = pack_workspace(ws)
     h, nc = p["w"].shape[:2]
     rec = torch.zeros(h, nc, RECORD_BYTES, dtype=torch.uint8, device=p["w"].device)
-    for key, off, n in (("w", RECORD_W, 16384), ("qg", RECORD_QG, 16384), ("kgt", RECORD_KGT, 16384), ("aqk", RECORD_AQK, 8192),
-                        ("u", RECORD_U, 16384)):
-        rec[:, :, off:off + n] = p[key].reshape(h, nc, -1).view(torch.uint8).reshape(h, nc, n)
-    rec[:, :, RECORD_DEC:RECORD_DEC + 512] = p["decay"].reshape(h, nc, 128).contiguous().view(torch.uint8).reshape(h, nc, 512)
+    for key, off, n in (
+        ("w", RECORD_W, 16384),
+        ("qg", RECORD_QG, 16384),
+        ("kgt", RECORD_KGT, 16384),
+        ("aqk", RECORD_AQK, 8192),
+        ("u", RECORD_U, 16384),
+    ):
+        rec[:, :, off : off + n] = (
+            p[key].reshape(h, nc, -1).view(torch.uint8).reshape(h, nc, n)
+        )
+    rec[:, :, RECORD_DEC : RECORD_DEC + 512] = (
+        p["decay"]
+        .reshape(h, nc, 128)
+        .contiguous()
+        .view(torch.uint8)
+        .reshape(h, nc, 512)
+    )
     return rec
 
 
 def unpack_record(rec):
     """Inverse of ``pack_record`` -> [Nc, H, ...] fp32 logical tiles (``unpack_workspace``'s dict)."""
     h, nc = rec.shape[:2]
-    get = lambda off, n, shape: rec[:, :, off:off + n].contiguous().view(torch.bfloat16).reshape(h, nc, *shape)
-    return unpack_workspace(dict(
-        w=get(RECORD_W, 16384, (4, 4, 64, 8)), qg=get(RECORD_QG, 16384, (4, 4, 64, 8)), kgt=get(RECORD_KGT, 16384, (8, 2, 64, 8)),
-        aqk=get(RECORD_AQK, 8192, (4, 2, 64, 8)), u=get(RECORD_U, 16384, (8, 4, 64, 4)),
-        decay=rec[:, :, RECORD_DEC:RECORD_DEC + 512].contiguous().view(torch.float32).reshape(h, nc, 128)))
+    get = lambda off, n, shape: (
+        rec[:, :, off : off + n]
+        .contiguous()
+        .view(torch.bfloat16)
+        .reshape(h, nc, *shape)
+    )
+    return unpack_workspace(
+        dict(
+            w=get(RECORD_W, 16384, (4, 4, 64, 8)),
+            qg=get(RECORD_QG, 16384, (4, 4, 64, 8)),
+            kgt=get(RECORD_KGT, 16384, (8, 2, 64, 8)),
+            aqk=get(RECORD_AQK, 8192, (4, 2, 64, 8)),
+            u=get(RECORD_U, 16384, (8, 4, 64, 4)),
+            decay=rec[:, :, RECORD_DEC : RECORD_DEC + 512]
+            .contiguous()
+            .view(torch.float32)
+            .reshape(h, nc, 128),
+        )
+    )
 
 
 def unpack_workspace(w):
@@ -234,8 +298,16 @@ def unpack_workspace(w):
     )
 
 
-def chunk_reference(ws, cu_seqlens, state_cache, state_indices, has_initial_state, checkpoint_state=None,
-                    checkpoint_offsets=None, checkpoint_rows=None):
+def chunk_reference(
+    ws,
+    cu_seqlens,
+    state_cache,
+    state_indices,
+    has_initial_state,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
+    checkpoint_rows=None,
+):
     """Delta-rule scan over the logical chunk operands; updates ``state_cache`` (and ``checkpoint_state``) in place.
 
     Returns o [T, 12, 128] fp32.
@@ -247,14 +319,24 @@ def chunk_reference(ws, cu_seqlens, state_cache, state_indices, has_initial_stat
     for ci, (n, c, t0, rows) in enumerate(table):
         if c == 0:
             slot = int(state_indices[n])
-            S = state_cache[slot].float().clone() if bool(has_initial_state[n]) else torch.zeros(NH, D, D, device=o.device)
-        nw, qg, kgt, aq, u, dec = (ws[k][ci] for k in ("nw", "qg", "kgt", "aqk", "u", "decay"))
+            S = (
+                state_cache[slot].float().clone()
+                if bool(has_initial_state[n])
+                else torch.zeros(NH, D, D, device=o.device)
+            )
+        nw, qg, kgt, aq, u, dec = (
+            ws[k][ci] for k in ("nw", "qg", "kgt", "aqk", "u", "decay")
+        )
         vn = u + nw @ S.transpose(1, 2)  # [H, 64, V]
         oc = qg @ S.transpose(1, 2) + aq @ vn
         S = S * dec[:, None, :] + vn.transpose(1, 2) @ kgt.transpose(1, 2)
-        o[t0:t0 + rows] = oc[:, :rows].transpose(0, 1)
+        o[t0 : t0 + rows] = oc[:, :rows].transpose(0, 1)
         nxt = table[ci + 1] if ci + 1 < len(table) else None
-        if checkpoint_offsets is not None and int(checkpoint_offsets[n]) > 0 and (c + 1) * BT == int(checkpoint_offsets[n]):
+        if (
+            checkpoint_offsets is not None
+            and int(checkpoint_offsets[n]) > 0
+            and (c + 1) * BT == int(checkpoint_offsets[n])
+        ):
             row = int(checkpoint_rows[n]) if checkpoint_rows is not None else n
             if row >= 0:
                 checkpoint_state[row] = S.to(checkpoint_state.dtype)
@@ -270,15 +352,45 @@ def gated_norm_reference(o, gate, norm_weight, eps):
     return (of * rstd * _f(norm_weight) * torch.sigmoid(_f(gate))).bfloat16()
 
 
-def kda_prefill_reference(mixed, raw_g, beta_logit, gate, A_log, dt_bias, lower_bound, conv_weight, conv_state, state_cache,
-                          state_indices, has_initial_state, cu_seqlens, norm_weight, norm_eps, scale=SCALE,
-                          checkpoint_state=None, checkpoint_offsets=None, checkpoint_rows=None):
+def kda_prefill_reference(
+    mixed,
+    raw_g,
+    beta_logit,
+    gate,
+    A_log,
+    dt_bias,
+    lower_bound,
+    conv_weight,
+    conv_state,
+    state_cache,
+    state_indices,
+    has_initial_state,
+    cu_seqlens,
+    norm_weight,
+    norm_eps,
+    scale=SCALE,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
+    checkpoint_rows=None,
+):
     """End to end: returns ``out`` [T, 12, 128] bf16; updates ``conv_state`` and ``state_cache`` (and the checkpoint) in place."""
-    conv, new_cs = conv_reference(mixed, conv_weight, conv_state, state_indices, has_initial_state, cu_seqlens)
-    q, k, v = conv[:, :LP], conv[:, LP:2 * LP], conv[:, 2 * LP:]
-    ws = prologue_reference(q, k, v, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, cu_seqlens)
-    o = chunk_reference(ws, cu_seqlens, state_cache, state_indices, has_initial_state, checkpoint_state, checkpoint_offsets,
-                        checkpoint_rows)
+    conv, new_cs = conv_reference(
+        mixed, conv_weight, conv_state, state_indices, has_initial_state, cu_seqlens
+    )
+    q, k, v = conv[:, :LP], conv[:, LP : 2 * LP], conv[:, 2 * LP :]
+    ws = prologue_reference(
+        q, k, v, raw_g, beta_logit, A_log, dt_bias, lower_bound, scale, cu_seqlens
+    )
+    o = chunk_reference(
+        ws,
+        cu_seqlens,
+        state_cache,
+        state_indices,
+        has_initial_state,
+        checkpoint_state,
+        checkpoint_offsets,
+        checkpoint_rows,
+    )
     for n in range(len(cu_seqlens) - 1):
         conv_state[int(state_indices[n])] = new_cs[n]
     return gated_norm_reference(o.bfloat16(), gate, norm_weight, norm_eps)

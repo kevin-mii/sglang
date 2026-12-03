@@ -72,7 +72,9 @@ def warmup_router_top16(device: torch.device) -> bool:
     if _is_capturing():
         return False
     try:
-        from sglang.kernels.ops.kimi_k3_flydsl.moe.router_sigmoid_bias_top16_e896_h7168 import top16
+        from sglang.kernels.ops.kimi_k3_flydsl.moe.router_sigmoid_bias_top16_e896_h7168 import (
+            top16,
+        )
 
         x = torch.zeros(16, 896, dtype=torch.float32, device=device)
         b = torch.zeros(896, dtype=torch.float32, device=device)
@@ -111,7 +113,9 @@ def k31_flydsl_router_top16(
         return None
     if not warmup_router_top16(route_logits.device):
         return None
-    from sglang.kernels.ops.kimi_k3_flydsl.moe.router_sigmoid_bias_top16_e896_h7168 import top16
+    from sglang.kernels.ops.kimi_k3_flydsl.moe.router_sigmoid_bias_top16_e896_h7168 import (
+        top16,
+    )
 
     if not route_logits.is_contiguous():
         route_logits = route_logits.contiguous()
@@ -298,7 +302,9 @@ def warmup_fp4_prefill_score(device: torch.device) -> bool:
     if _is_capturing():
         return False
     try:
-        from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_score_d128_h32 import score_rows
+        from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_score_d128_h32 import (
+            score_rows,
+        )
 
         score_rows(
             torch.zeros(8, 32, 64, dtype=torch.uint8, device=device),
@@ -350,7 +356,9 @@ def k31_flydsl_fp4_prefill_score(
     dev = keys.payload.device
     if not warmup_fp4_prefill_score(dev):
         return None
-    from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_score_d128_h32 import score_rows
+    from sglang.kernels.ops.kimi_k3_flydsl.indexer.mxfp4_prefill_score_d128_h32 import (
+        score_rows,
+    )
 
     logits = torch.empty((rows, num_keys), dtype=torch.float32, device=dev)
     score_rows(
@@ -381,7 +389,10 @@ def warmup_kda_prefill(device: torch.device) -> bool:
     if _is_capturing():
         return False
     try:
-        from sglang.kernels.ops.kimi_k3_flydsl.attention.kda_prefill_h12_d128 import chunk_table, prefill
+        from sglang.kernels.ops.kimi_k3_flydsl.attention.kda_prefill_h12_d128 import (
+            chunk_table,
+            prefill,
+        )
 
         # Warm up both mega (<=3072) and staged (>3072) paths lightly
         T = 64
@@ -391,7 +402,9 @@ def warmup_kda_prefill(device: torch.device) -> bool:
         idx = torch.zeros(1, dtype=torch.int32, device=device)
         hi = torch.zeros(1, dtype=torch.bool, device=device)
         tbl = chunk_table(cu, ci, idx, hi)
-        conv_s = torch.zeros(1, 3, 4608, dtype=torch.bfloat16, device=device).transpose(1, 2)
+        conv_s = torch.zeros(1, 3, 4608, dtype=torch.bfloat16, device=device).transpose(
+            1, 2
+        )
         ssm_s = torch.zeros(1, 12, 128, 128, dtype=torch.float32, device=device)
         out = torch.empty(T, 12, 128, dtype=torch.bfloat16, device=device)
         prefill(
@@ -423,11 +436,15 @@ def warmup_kda_prefill(device: torch.device) -> bool:
         return False
 
 
-def _get_kda_prefill_plan(forward_metadata, seq_lens_cpu, query_start_loc, cache_indices, has_init):
+def _get_kda_prefill_plan(
+    forward_metadata, seq_lens_cpu, query_start_loc, cache_indices, has_init
+):
     plan = getattr(forward_metadata, "_k31_flydsl_kda_prefill_plan", None)
     if plan is not None:
         return plan
-    from sglang.kernels.ops.kimi_k3_flydsl.attention.kda_prefill_h12_d128 import chunk_table
+    from sglang.kernels.ops.kimi_k3_flydsl.attention.kda_prefill_h12_d128 import (
+        chunk_table,
+    )
 
     dev = query_start_loc.device
     chunk_counts = [max(1, (int(s) + 63) // 64) for s in seq_lens_cpu]

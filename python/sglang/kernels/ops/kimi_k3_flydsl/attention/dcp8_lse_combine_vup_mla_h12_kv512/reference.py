@@ -36,19 +36,32 @@ def row_mask(num_rows, seq_lens, query_start_loc, device):
         return valid
     qsl = query_start_loc.tolist()
     n = seq_lens.shape[0]
-    valid[qsl[n]:] = False
+    valid[qsl[n] :] = False
     for i, sl in enumerate(seq_lens.tolist()):
         if sl == 0:
-            valid[qsl[i]:qsl[i + 1]] = False
+            valid[qsl[i] : qsl[i + 1]] = False
     return valid
 
 
 def partial_v(x, w_uv):
     """bf16 [T, n, 128]: ``x [T, n, 512] @ w_uv [n, 512, 128]`` per head, fp32 accumulate."""
-    return torch.bmm(x.float().transpose(0, 1), w_uv.float()).transpose(0, 1).to(torch.bfloat16)
+    return (
+        torch.bmm(x.float().transpose(0, 1), w_uv.float())
+        .transpose(0, 1)
+        .to(torch.bfloat16)
+    )
 
 
-def combine_reference(xs, lses, w_uv, rank, seq_lens=None, query_start_loc=None, is_lse_base_on_e=True, gate=None):
+def combine_reference(
+    xs,
+    lses,
+    w_uv,
+    rank,
+    seq_lens=None,
+    query_start_loc=None,
+    is_lse_base_on_e=True,
+    gate=None,
+):
     """out bf16 [T, 12, 128] of ``rank``'s heads from the 8 ranks' partials ``xs`` (each [T, >=96, 512] bf16) and
     ``lses`` (each [T, >=96] fp32); ``seq_lens`` / ``query_start_loc`` are one list per rank (or None). With ``gate``
     ([T, 1536] bf16, the DSA output gate) the result is ``bf16(out * sigmoid(gate))`` in fp32."""
@@ -59,7 +72,10 @@ def combine_reference(xs, lses, w_uv, rank, seq_lens=None, query_start_loc=None,
         vs.append(partial_v(xs[r][:, sl], w_uv[sl]).float())
         lse = lses[r][:, sl].float()
         if seq_lens is not None:
-            lse = lse.masked_fill(~row_mask(t, seq_lens[r], query_start_loc[r], lse.device)[:, None], -math.inf)
+            lse = lse.masked_fill(
+                ~row_mask(t, seq_lens[r], query_start_loc[r], lse.device)[:, None],
+                -math.inf,
+            )
         ls.append(torch.where(lse.isnan() | (lse == math.inf), -math.inf, lse))
     lse = torch.stack(ls)  # [8, T, 12]
     m = lse.amax(0)
@@ -69,8 +85,12 @@ def combine_reference(xs, lses, w_uv, rank, seq_lens=None, query_start_loc=None,
     w = torch.where(w.isnan(), torch.zeros_like(w), w)
     acc = torch.zeros_like(vs[0])
     for r in range(WORLD):
-        acc = acc + torch.where(w[r][..., None] == 0, torch.zeros_like(vs[r]), vs[r] * w[r][..., None])
+        acc = acc + torch.where(
+            w[r][..., None] == 0, torch.zeros_like(vs[r]), vs[r] * w[r][..., None]
+        )
     out = acc.to(torch.bfloat16)
     if gate is not None:
-        out = (out.float() * torch.sigmoid(gate.float()).view(t, HPR, V)).to(torch.bfloat16)
+        out = (out.float() * torch.sigmoid(gate.float()).view(t, HPR, V)).to(
+            torch.bfloat16
+        )
     return out

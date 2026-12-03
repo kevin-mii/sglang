@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Host side of the MoE router: the load-time weight layout, K split by rows, the launches, the warm-up."""
+
 import functools
 import struct
 
@@ -9,8 +10,14 @@ import torch
 from sglang.kernels.ops.kimi_k3_flydsl.warm_up import entry
 
 from .aux import WORKSPACE_WORDS, aux_capacity
-from .kernel import FLAG_WORDS, MT_MAX, compile_router_e896_h7168, partial_bytes, slab_rows
-from .reference import E, H, TOPK
+from .kernel import (
+    FLAG_WORDS,
+    MT_MAX,
+    compile_router_e896_h7168,
+    partial_bytes,
+    slab_rows,
+)
+from .reference import TOPK, E, H
 from .topk import compile_router_sigmoid_bias_top16_e896
 
 MAX_M = 16 * MT_MAX
@@ -18,14 +25,18 @@ MOE_BUF_COLS = 3584  # the latent width of the MoE output the aux launch zeroes
 # row tile (16 rows) -> (K splits, waves along the columns, fragments per column wave[, row splits])
 # measured (benchmark_router.py, graph, min of 15): up to 48 rows more K splits to use every CU; above, two row splits of
 # half the K splits (half the slab bytes; the pair of workgroups sharing the weights sits on one XCD)
-CONFIG_BY_MT = {mt: (16, 4, 1) if mt <= 3 else (8, 4, 1, 2) for mt in range(1, MT_MAX + 1)}
+CONFIG_BY_MT = {
+    mt: (16, 4, 1) if mt <= 3 else (8, 4, 1, 2) for mt in range(1, MT_MAX + 1)
+}
 
 
 def supports(w: torch.Tensor, bias: torch.Tensor | None = None) -> bool:
     """Whether ``w`` is the [896, 7168] bf16 contiguous router weight (either layout) and ``bias`` the fp32 [896]
     correction bias (or None)."""
     ok = tuple(w.shape) == (E, H) and w.dtype == torch.bfloat16 and w.is_contiguous()
-    return ok and (bias is None or (tuple(bias.shape) == (E,) and bias.dtype == torch.float32))
+    return ok and (
+        bias is None or (tuple(bias.shape) == (E,) and bias.dtype == torch.float32)
+    )
 
 
 def shuffle_weight(w: torch.Tensor) -> torch.Tensor:
@@ -52,8 +63,12 @@ def m_tile_fragments(m: int) -> int:
 
 
 @functools.cache
-def _router_kernel(mt: int, ks: int, shuf: bool, fused: bool, wn: int, nrw: int, aux: bool, ms: int = 1):
-    return compile_router_e896_h7168(mt, ks, int(shuf), int(fused), wn, nrw, int(aux), 0, 0, ms)
+def _router_kernel(
+    mt: int, ks: int, shuf: bool, fused: bool, wn: int, nrw: int, aux: bool, ms: int = 1
+):
+    return compile_router_e896_h7168(
+        mt, ks, int(shuf), int(fused), wn, nrw, int(aux), 0, 0, ms
+    )
 
 
 @functools.cache
@@ -82,8 +97,12 @@ def _workspace(device: torch.device, stream: int, mt: int, config: tuple):
     ws = _WORK.get(key)
     if ws is None:
         ks, wn, _, ms = _config(mt, config)
-        ws = (torch.zeros(partial_bytes(mt, ks, wn, ms), dtype=torch.uint8, device=device),
-              torch.zeros(FLAG_WORDS, dtype=torch.int32, device=device))
+        ws = (
+            torch.zeros(
+                partial_bytes(mt, ks, wn, ms), dtype=torch.uint8, device=device
+            ),
+            torch.zeros(FLAG_WORDS, dtype=torch.int32, device=device),
+        )
         _WORK[key] = ws
     return ws
 
@@ -97,7 +116,9 @@ def _aux_workspace(device: torch.device, stream: int, m: int):
     key = (device.index, stream, m)
     ws = _AUX_WORK.get(key)
     if ws is None:
-        ws = _AUX_WORK[key] = torch.zeros(WORKSPACE_WORDS, dtype=torch.int32, device=device)
+        ws = _AUX_WORK[key] = torch.zeros(
+            WORKSPACE_WORDS, dtype=torch.int32, device=device
+        )
     return ws
 
 
@@ -116,21 +137,37 @@ def make_aux(m: int, device: torch.device, zero_moe_buf: bool = True) -> dict:
     ``aiter.presorted_moe.aux_sort_capacity``); ``moe_buf`` [m, 3584] bf16 is zeroed by the launch when ``zero_moe_buf``."""
     cap = aux_capacity(m)
     i32 = torch.int32
-    return {"sorted_token_ids": torch.empty(cap, dtype=i32, device=device),
-            "sorted_weights": torch.empty(cap, dtype=torch.float32, device=device),
-            "sorted_expert_ids": torch.empty(cap // 16, dtype=i32, device=device),
-            "num_valid_ids": torch.empty(2, dtype=i32, device=device),
-            "m_indices": torch.empty(cap, dtype=i32, device=device),
-            "reverse_sorted": torch.empty(m * TOPK, dtype=i32, device=device),
-            "moe_buf": torch.empty(m, MOE_BUF_COLS, dtype=torch.bfloat16, device=device) if zero_moe_buf else None}
+    return {
+        "sorted_token_ids": torch.empty(cap, dtype=i32, device=device),
+        "sorted_weights": torch.empty(cap, dtype=torch.float32, device=device),
+        "sorted_expert_ids": torch.empty(cap // 16, dtype=i32, device=device),
+        "num_valid_ids": torch.empty(2, dtype=i32, device=device),
+        "m_indices": torch.empty(cap, dtype=i32, device=device),
+        "reverse_sorted": torch.empty(m * TOPK, dtype=i32, device=device),
+        "moe_buf": torch.empty(m, MOE_BUF_COLS, dtype=torch.bfloat16, device=device)
+        if zero_moe_buf
+        else None,
+    }
 
 
-def _launch(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, scale: float, out: tuple | None,
-            shuffled: bool, aux: dict | None = None):
+def _launch(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    out: tuple | None,
+    shuffled: bool,
+    aux: dict | None = None,
+):
     """One launch: the whole router into ``out`` (and the sort into ``aux``), or (``out`` None) the GEMM partials alone;
     -> (slabs, K splits)."""
     m = x.shape[0]
-    assert x.ndim == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_contiguous()
+    assert (
+        x.ndim == 2
+        and x.shape[1] == H
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    )
     assert supports(w) and x.device == w.device and 1 <= m <= MAX_M
     stream = torch.cuda.current_stream()
     mt = m_tile_fragments(m)
@@ -142,40 +179,105 @@ def _launch(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, scale: 
         bias_ptr = ow = oid = row_stride = 0
     else:
         weights, ids = out
-        assert weights.stride(0) == ids.stride(0) and weights.stride(1) == ids.stride(1) == 1
-        bias_ptr, ow, oid, row_stride = bias.data_ptr(), weights.data_ptr(), ids.data_ptr(), weights.stride(0)
+        assert (
+            weights.stride(0) == ids.stride(0)
+            and weights.stride(1) == ids.stride(1) == 1
+        )
+        bias_ptr, ow, oid, row_stride = (
+            bias.data_ptr(),
+            weights.data_ptr(),
+            ids.data_ptr(),
+            weights.stride(0),
+        )
         if aux is not None:
             cap = aux_capacity(m)
-            for t, n in ((aux["sorted_token_ids"], cap), (aux["sorted_weights"], cap), (aux["sorted_expert_ids"], cap // 16),
-                         (aux["num_valid_ids"], 2), (aux["m_indices"], cap), (aux["reverse_sorted"], m * TOPK)):
+            for t, n in (
+                (aux["sorted_token_ids"], cap),
+                (aux["sorted_weights"], cap),
+                (aux["sorted_expert_ids"], cap // 16),
+                (aux["num_valid_ids"], 2),
+                (aux["m_indices"], cap),
+                (aux["reverse_sorted"], m * TOPK),
+            ):
                 assert t.is_contiguous() and t.numel() >= n and t.device == x.device
             mb = aux.get("moe_buf")
             zvecs = 0 if mb is None else m * MOE_BUF_COLS * 2 // 16
-            ptrs = [_aux_workspace(x.device, stream.cuda_stream, m).data_ptr(), aux["sorted_token_ids"].data_ptr(), aux["sorted_weights"].data_ptr(),
-                    aux["sorted_expert_ids"].data_ptr(), aux["num_valid_ids"].data_ptr(), aux["m_indices"].data_ptr(),
-                    aux["reverse_sorted"].data_ptr(), 0 if mb is None else mb.data_ptr()]
-    _run(_router_kernel(mt, ks, bool(shuffled), out is not None, wn, nrw, aux is not None, ms), x.data_ptr(), w.data_ptr(),
-         part.data_ptr(), counters.data_ptr(), bias_ptr, ow, oid, *ptrs, m, row_stride, _bits(scale), cap, zvecs, stream)
+            ptrs = [
+                _aux_workspace(x.device, stream.cuda_stream, m).data_ptr(),
+                aux["sorted_token_ids"].data_ptr(),
+                aux["sorted_weights"].data_ptr(),
+                aux["sorted_expert_ids"].data_ptr(),
+                aux["num_valid_ids"].data_ptr(),
+                aux["m_indices"].data_ptr(),
+                aux["reverse_sorted"].data_ptr(),
+                0 if mb is None else mb.data_ptr(),
+            ]
+    _run(
+        _router_kernel(
+            mt, ks, bool(shuffled), out is not None, wn, nrw, aux is not None, ms
+        ),
+        x.data_ptr(),
+        w.data_ptr(),
+        part.data_ptr(),
+        counters.data_ptr(),
+        bias_ptr,
+        ow,
+        oid,
+        *ptrs,
+        m,
+        row_stride,
+        _bits(scale),
+        cap,
+        zvecs,
+        stream,
+    )
     return part, ks
 
 
-def _top16(part: torch.Tensor, ks: int, bias: torch.Tensor, routed_scaling_factor: float, out: tuple, m: int):
+def _top16(
+    part: torch.Tensor,
+    ks: int,
+    bias: torch.Tensor,
+    routed_scaling_factor: float,
+    out: tuple,
+    m: int,
+):
     weights, ids = out
-    assert weights.stride(0) == ids.stride(0) and weights.stride(1) == ids.stride(1) == 1
-    _run(_topk_kernel(ks), part.data_ptr(), bias.data_ptr(), weights.data_ptr(), ids.data_ptr(), m,
-         weights.stride(0), _bits(routed_scaling_factor), torch.cuda.current_stream())
+    assert (
+        weights.stride(0) == ids.stride(0) and weights.stride(1) == ids.stride(1) == 1
+    )
+    _run(
+        _topk_kernel(ks),
+        part.data_ptr(),
+        bias.data_ptr(),
+        weights.data_ptr(),
+        ids.data_ptr(),
+        m,
+        weights.stride(0),
+        _bits(routed_scaling_factor),
+        torch.cuda.current_stream(),
+    )
 
 
-def router_logits(x: torch.Tensor, w: torch.Tensor, *, shuffled: bool = False) -> torch.Tensor:
+def router_logits(
+    x: torch.Tensor, w: torch.Tensor, *, shuffled: bool = False
+) -> torch.Tensor:
     """fp32 logits [M, 896] = the partial slabs of the GEMM summed in slice order (what the top-k stage computes); for
     tests and benchmarks, serving never materialises them."""
     m = x.shape[0]
     if m > MAX_M:
-        return torch.cat([router_logits(x[i:i + MAX_M], w, shuffled=shuffled) for i in range(0, m, MAX_M)])
+        return torch.cat(
+            [
+                router_logits(x[i : i + MAX_M], w, shuffled=shuffled)
+                for i in range(0, m, MAX_M)
+            ]
+        )
     part, ks = _launch(x, w, None, 1.0, None, shuffled)
     mt = m_tile_fragments(m)
     rows = slab_rows(mt, _config(mt)[1], _config(mt)[3])
-    slabs = part.view(torch.int32).view(ks, rows, E)[:, :m] & -2  # the fused launch drops each word's lowest bit (parity tag)
+    slabs = (
+        part.view(torch.int32).view(ks, rows, E)[:, :m] & -2
+    )  # the fused launch drops each word's lowest bit (parity tag)
     slabs = slabs.view(torch.float32)
     logits = slabs[0].clone()
     for k in range(1, ks):
@@ -183,23 +285,41 @@ def router_logits(x: torch.Tensor, w: torch.Tensor, *, shuffled: bool = False) -
     return logits
 
 
-def top16(logits: torch.Tensor, bias: torch.Tensor, routed_scaling_factor: float = 1.0,
-          out: tuple | None = None):
+def top16(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scaling_factor: float = 1.0,
+    out: tuple | None = None,
+):
     """(weights fp32 [M, 16], ids int32 [M, 16]) from fp32 logits [M, 896]: AITER's biased top-16 (sigmoid + bias,
     renormalised, times the scale)."""
     m = logits.shape[0]
-    assert logits.dtype == torch.float32 and logits.shape[1] == E and logits.is_contiguous()
+    assert (
+        logits.dtype == torch.float32
+        and logits.shape[1] == E
+        and logits.is_contiguous()
+    )
     assert bias.dtype == torch.float32 and bias.shape == (E,) and bias.is_contiguous()
     if out is None:
-        out = (torch.empty(m, TOPK, dtype=torch.float32, device=logits.device),
-               torch.empty(m, TOPK, dtype=torch.int32, device=logits.device))
+        out = (
+            torch.empty(m, TOPK, dtype=torch.float32, device=logits.device),
+            torch.empty(m, TOPK, dtype=torch.int32, device=logits.device),
+        )
     if m:
         _top16(logits, 1, bias, routed_scaling_factor, out, m)
     return out
 
 
-def _router(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, routed_scaling_factor: float = 1.0,
-            out: tuple | None = None, *, shuffled: bool = False, aux: dict | None = None):
+def _router(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scaling_factor: float = 1.0,
+    out: tuple | None = None,
+    *,
+    shuffled: bool = False,
+    aux: dict | None = None,
+):
     """(topk_weights fp32 [M, 16], topk_ids int32 [M, 16]) of the router: x [M, 7168] @ W^T, then AITER's biased top-16
     (sigmoid, + bias, renormalised, times ``routed_scaling_factor``; slots in descending score order). W = w (row-major
     [896, 7168]) or shuffle_weight's layout. Any M (above 192 rows: launches of 192 rows). One launch, deterministic, no
@@ -207,13 +327,21 @@ def _router(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, routed_scaling
     m = x.shape[0]
     assert bias.dtype == torch.float32 and bias.shape == (E,) and bias.is_contiguous()
     if out is None:
-        out = (torch.empty(m, TOPK, dtype=torch.float32, device=x.device),
-               torch.empty(m, TOPK, dtype=torch.int32, device=x.device))
+        out = (
+            torch.empty(m, TOPK, dtype=torch.float32, device=x.device),
+            torch.empty(m, TOPK, dtype=torch.int32, device=x.device),
+        )
     if m > MAX_M:
         assert aux is None, "the sort covers one launch of at most 192 rows"
         for i in range(0, m, MAX_M):
-            _router(x[i:i + MAX_M], w, bias, routed_scaling_factor, (out[0][i:i + MAX_M], out[1][i:i + MAX_M]),
-                    shuffled=shuffled)
+            _router(
+                x[i : i + MAX_M],
+                w,
+                bias,
+                routed_scaling_factor,
+                (out[0][i : i + MAX_M], out[1][i : i + MAX_M]),
+                shuffled=shuffled,
+            )
         return out
     if m:
         _launch(x, w, bias, routed_scaling_factor, out, shuffled, aux)
@@ -225,13 +353,32 @@ def _mode(x, w, bias, routed_scaling_factor=1.0, out=None, *, shuffled=False, au
     return (bool(shuffled), aux is not None)
 
 
-def _inputs(mode, n, x, w, bias, routed_scaling_factor=1.0, out=None, *, shuffled=False, aux=None):
+def _inputs(
+    mode,
+    n,
+    x,
+    w,
+    bias,
+    routed_scaling_factor=1.0,
+    out=None,
+    *,
+    shuffled=False,
+    aux=None,
+):
     kw = {"shuffled": shuffled}
     if mode[1]:
         kw["aux"] = make_aux(n, x.device)
-    return (torch.zeros(n, H, dtype=torch.bfloat16, device=x.device), w, bias, routed_scaling_factor), kw
+    return (
+        torch.zeros(n, H, dtype=torch.bfloat16, device=x.device),
+        w,
+        bias,
+        routed_scaling_factor,
+    ), kw
 
 
 router_sigmoid_bias_top16_e896_h7168 = entry(
-    "moe/router_sigmoid_bias_top16_e896_h7168", mode=_mode, sizes=lambda mode: [16 * mt for mt in range(1, MT_MAX + 1)],
-    inputs=_inputs)(_router)
+    "moe/router_sigmoid_bias_top16_e896_h7168",
+    mode=_mode,
+    sizes=lambda mode: [16 * mt for mt in range(1, MT_MAX + 1)],
+    inputs=_inputs,
+)(_router)

@@ -58,11 +58,17 @@ from .reference import (
 )
 from .scan import SC1, STATE_BYTES, _fp, _pack, _u_f32
 
-NSLICE = 8 // WALK_GROUPS  # value slices (16 columns) of a walk workgroup: one per compute wave; the other waves move data
+NSLICE = (
+    8 // WALK_GROUPS
+)  # value slices (16 columns) of a walk workgroup: one per compute wave; the other waves move data
 NHELP = 4 - NSLICE
-UNIT = 8 * WALK_GROUPS  # a pair's workgroups sit on one XCD: unit u -> pair (u // UNIT) * 8 + u % 8, slice group (u // 8) % WALK_GROUPS
+UNIT = (
+    8 * WALK_GROUPS
+)  # a pair's workgroups sit on one XCD: unit u -> pair (u // UNIT) * 8 + u % 8, slice group (u // 8) % WALK_GROUPS
 SLOT = 17 * 1024  # a ring slot: w (16 KB) or kgt (16 KB) | decay (1 KB)
-U_BASE = 4 * SLOT  # u slices of the compute waves, double buffered: [parity][wave][2 KB]
+U_BASE = (
+    4 * SLOT
+)  # u slices of the compute waves, double buffered: [parity][wave][2 KB]
 FLAG_BASE = U_BASE + 2 * NSLICE * 2048  # two 256 B slots of DMA'd flags per helper wave
 WALK_LDS = FLAG_BASE + 512 * NHELP
 SREC_S = 0
@@ -73,10 +79,18 @@ POLL_LIMIT = 1 << 22
 
 def _dma_piece_so(rs, lds_addr, voff, soff):
     d = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_addr))
-    lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d)))
+    lp = fx.to_llvm_ptr(
+        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d))
+    )
     _rocdl_ods.raw_ptr_buffer_load_async_lds(
-        rs, lp, fx.Int32(16).ir_value(), fx.Int32(voff).ir_value(), fx.Int32(soff).ir_value(), fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0))
+        rs,
+        lp,
+        fx.Int32(16).ir_value(),
+        fx.Int32(voff).ir_value(),
+        fx.Int32(soff).ir_value(),
+        fx.Int32(0).ir_value(),
+        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0),
+    )
 
 
 def flags_ints(nc):
@@ -86,7 +100,9 @@ def flags_ints(nc):
 
 def flag_ready(fr, idx, need):
     """A flag loaded at agent scope (0 when ``need`` is false)."""
-    return buffer_ops.buffer_load(fr, idx, vec_width=1, dtype=fx.Int32, mask=need, cache_modifier=SC1)
+    return buffer_ops.buffer_load(
+        fr, idx, vec_width=1, dtype=fx.Int32, mask=need, cache_modifier=SC1
+    )
 
 
 @ASTRewriter.transform
@@ -105,11 +121,19 @@ def spin_until(fr, idx, need, v0, nap=1):
 def dma_flag(rs, lds_addr, idx, need):
     """Flag word ``idx`` into the 256 B LDS slot at ``lds_addr`` (4 bytes per lane, agent scope; 0 when ``need`` is false)."""
     d = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_addr))
-    lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d)))
+    lp = fx.to_llvm_ptr(
+        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d))
+    )
     off = need.select(fx.Int32(idx) * 4, fx.Int32(0x7FFFFFF0))
     _rocdl_ods.raw_ptr_buffer_load_async_lds(
-        rs, lp, fx.Int32(4).ir_value(), off.ir_value(), fx.Int32(0).ir_value(), fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), SC1))
+        rs,
+        lp,
+        fx.Int32(4).ir_value(),
+        off.ir_value(),
+        fx.Int32(0).ir_value(),
+        fx.Int32(0).ir_value(),
+        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), SC1),
+    )
 
 
 @ASTRewriter.transform
@@ -166,27 +190,75 @@ def walk_body(
         h = pair % NH
         cu_r = buffer_ops.create_buffer_resource_from_addr(arg_cu)
         tok0 = fx.Int32(buffer_ops.buffer_load(cu_r, seq, vec_width=1, is_scalar=True))
-        tok1 = fx.Int32(buffer_ops.buffer_load(cu_r, seq + 1, vec_width=1, is_scalar=True))
-        c0 = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_choff), seq * 2, vec_width=1, is_scalar=True))
-        slot = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_sidx), seq, vec_width=1, is_scalar=True))
-        has_w = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_has), seq // 4, vec_width=1, is_scalar=True))
+        tok1 = fx.Int32(
+            buffer_ops.buffer_load(cu_r, seq + 1, vec_width=1, is_scalar=True)
+        )
+        c0 = fx.Int32(
+            buffer_ops.buffer_load(
+                buffer_ops.create_buffer_resource_from_addr(arg_choff),
+                seq * 2,
+                vec_width=1,
+                is_scalar=True,
+            )
+        )
+        slot = fx.Int32(
+            buffer_ops.buffer_load(
+                buffer_ops.create_buffer_resource_from_addr(arg_sidx),
+                seq,
+                vec_width=1,
+                is_scalar=True,
+            )
+        )
+        has_w = fx.Int32(
+            buffer_ops.buffer_load(
+                buffer_ops.create_buffer_resource_from_addr(arg_has),
+                seq // 4,
+                vec_width=1,
+                is_scalar=True,
+            )
+        )
         if const_expr(ckpt):
-            ck_off = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_ckoff), seq, vec_width=1, is_scalar=True))
-            ck_row = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_ckrow), seq, vec_width=1, is_scalar=True))
+            ck_off = fx.Int32(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_ckoff),
+                    seq,
+                    vec_width=1,
+                    is_scalar=True,
+                )
+            )
+            ck_row = fx.Int32(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_ckrow),
+                    seq,
+                    vec_width=1,
+                    is_scalar=True,
+                )
+            )
         nch = (tok1 - tok0 + (BT - 1)) // BT
         if nch > 0:
             lane16 = lane * 16
-            rec_r = _fp(arg_ws + fx.Int64(h * i32_nc + c0) * RECORD_BYTES, nch * RECORD_BYTES)
-            sb_r = _fp(arg_sb + fx.Int64(h * i32_nc + c0) * SREC_BYTES, nch * SREC_BYTES)
+            rec_r = _fp(
+                arg_ws + fx.Int64(h * i32_nc + c0) * RECORD_BYTES, nch * RECORD_BYTES
+            )
+            sb_r = _fp(
+                arg_sb + fx.Int64(h * i32_nc + c0) * SREC_BYTES, nch * SREC_BYTES
+            )
             if const_expr(fl):
-                f_r = buffer_ops.create_buffer_resource_from_addr(arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0))
+                f_r = buffer_ops.create_buffer_resource_from_addr(
+                    arg_flags, num_records_bytes=fx.Int32(0x7FFFFFF0)
+                )
                 f2_base = NH * i32_nc * WALK_GROUPS * FLAG_STRIDE
 
                 def f1_idx(c):
-                    return ((h * i32_nc + c0 + fx.min(c, nch - 1)) * WALK_GROUPS + sg) * FLAG_STRIDE
+                    return (
+                        (h * i32_nc + c0 + fx.min(c, nch - 1)) * WALK_GROUPS + sg
+                    ) * FLAG_STRIDE
 
                 def f2_idx(c):
-                    return f2_base + ((h * i32_nc + c0 + c) * WALK_GROUPS + sg) * FLAG_STRIDE
+                    return (
+                        f2_base
+                        + ((h * i32_nc + c0 + c) * WALK_GROUPS + sg) * FLAG_STRIDE
+                    )
 
             def so(c):
                 return fx.min(c, nch - 1) * RECORD_BYTES
@@ -196,47 +268,103 @@ def walk_body(
                 vs0 = sg * NSLICE + wave
                 ubase = lds_base + U_BASE + wave * 2048
                 has = ((has_w >> ((seq % 4) * 8)) & 0xFF) != 0
-                src_r = _fp(arg_state + fx.Int64(slot) * i64_slot_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
-                s0 = [buffer_ops.buffer_load(src_r, (16 * vs0 + l16) * D + 16 * kt + 4 * qg, vec_width=4, dtype=fx.Float32, mask=has)
-                      for kt in range_constexpr(8)]
+                src_r = _fp(
+                    arg_state
+                    + fx.Int64(slot) * i64_slot_bytes
+                    + fx.Int64(h) * STATE_BYTES,
+                    STATE_BYTES,
+                )
+                s0 = [
+                    buffer_ops.buffer_load(
+                        src_r,
+                        (16 * vs0 + l16) * D + 16 * kt + 4 * qg,
+                        vec_width=4,
+                        dtype=fx.Float32,
+                        mask=has,
+                    )
+                    for kt in range_constexpr(8)
+                ]
                 sched_barrier()
-                for c, st in range(0, fx.Int64(nch), 1, init=[fx.as_ir_value(x) for x in s0]):
+                for c, st in range(
+                    0, fx.Int64(nch), 1, init=[fx.as_ir_value(x) for x in s0]
+                ):
                     ci = fx.Int32(c)
                     S = [Vec(st[kt]) for kt in range_constexpr(8)]
                     fx.rocdl.s_waitcnt(vmcnt=6 + nck, lgkmcnt=0)
                     barrier()
                     sched_barrier()
                     if const_expr(arg_ts is not None):
-                        t_now = fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])).to(fx.Int32)
-                        ts_r = buffer_ops.create_buffer_resource_from_addr(arg_ts, num_records_bytes=fx.Int32(0x7FFFFFF0))
+                        t_now = fx.Int64(
+                            llvm.call_intrinsic(
+                                T.i64, "llvm.amdgcn.s.memrealtime", [], [], []
+                            )
+                        ).to(fx.Int32)
+                        ts_r = buffer_ops.create_buffer_resource_from_addr(
+                            arg_ts, num_records_bytes=fx.Int32(0x7FFFFFF0)
+                        )
                         if (tx == 0) & (sg == 0):
-                            buffer_ops.buffer_store(t_now, ts_r, (1 << 20) + ((h * i32_nc + c0 + ci) * WALK_GROUPS + sg))
+                            buffer_ops.buffer_store(
+                                t_now,
+                                ts_r,
+                                (1 << 20) + ((h * i32_nc + c0 + ci) * WALK_GROUPS + sg),
+                            )
                     par = ci % 2
-                    u_raw = [lds_load2(ubase + par * (NSLICE * 2048) + mt * 512 + lane * 8) for mt in range_constexpr(4)]
+                    u_raw = [
+                        lds_load2(ubase + par * (NSLICE * 2048) + mt * 512 + lane * 8)
+                        for mt in range_constexpr(4)
+                    ]
                     wbase = lds_base + par * 2 * SLOT + lane16
-                    order = [(mt, ks) for ks in range_constexpr(4) for mt in range_constexpr(4)]
+                    order = [
+                        (mt, ks)
+                        for ks in range_constexpr(4)
+                        for mt in range_constexpr(4)
+                    ]
                     wfr = [lds_load4(wbase + (mt * 4 + ks) * 1024) for mt, ks in order]
                     sf = [_pack(S[2 * ks], S[2 * ks + 1]) for ks in range_constexpr(4)]
                     sbc = ci * SREC_BYTES
                     for ks in range_constexpr(4):
-                        buffer_ops.buffer_store(sf[ks], sb_r, lane * 4, cache_modifier=SC1, soffset_bytes=sbc + (SREC_S + (vs0 * 4 + ks) * 1024))
+                        buffer_ops.buffer_store(
+                            sf[ks],
+                            sb_r,
+                            lane * 4,
+                            cache_modifier=SC1,
+                            soffset_bytes=sbc + (SREC_S + (vs0 * 4 + ks) * 1024),
+                        )
                     sched_barrier()
                     vn = _u_f32(u_raw)
                     for i in range_constexpr(16):
                         mt, ks = order[i]
                         vn[mt] = mfma(wfr[i], sf[ks], vn[mt])
                     sched_barrier()
-                    vnf = [_pack(vn[2 * ksp], vn[2 * ksp + 1]) for ksp in range_constexpr(2)]
+                    vnf = [
+                        _pack(vn[2 * ksp], vn[2 * ksp + 1])
+                        for ksp in range_constexpr(2)
+                    ]
                     for ksp in range_constexpr(2):
-                        buffer_ops.buffer_store(vnf[ksp], sb_r, lane * 4, cache_modifier=SC1, soffset_bytes=sbc + (SREC_VN + (vs0 * 2 + ksp) * 1024))
+                        buffer_ops.buffer_store(
+                            vnf[ksp],
+                            sb_r,
+                            lane * 4,
+                            cache_modifier=SC1,
+                            soffset_bytes=sbc + (SREC_VN + (vs0 * 2 + ksp) * 1024),
+                        )
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     barrier()
                     sched_barrier()
-                    korder = [(kt, ksp) for ksp in range_constexpr(2) for kt in range_constexpr(8)]
+                    korder = [
+                        (kt, ksp)
+                        for ksp in range_constexpr(2)
+                        for kt in range_constexpr(8)
+                    ]
                     kbase = lds_base + (par * 2 + 1) * SLOT + lane16
-                    kfr = [lds_load4(kbase + (kt * 2 + ksp) * 1024) for kt, ksp in korder]
+                    kfr = [
+                        lds_load4(kbase + (kt * 2 + ksp) * 1024) for kt, ksp in korder
+                    ]
                     dbase = lds_base + (par * 2 + 1) * SLOT + 16 * 1024 + qg * 16
-                    d4s = [lds_load4(dbase + kt * 64).bitcast(fx.Float32) for kt in range_constexpr(8)]
+                    d4s = [
+                        lds_load4(dbase + kt * 64).bitcast(fx.Float32)
+                        for kt in range_constexpr(8)
+                    ]
                     s_new = [S[kt] * d4s[kt] for kt in range_constexpr(8)]
                     sched_barrier()
                     for i in range_constexpr(16):
@@ -245,15 +373,32 @@ def walk_body(
                     sched_barrier()
                     if const_expr(ckpt):
                         hit = ((ci + 1) * BT == ck_off) & (ck_row >= 0) & (ck_off > 0)
-                        ck_r = _fp(arg_ck + fx.Int64(fx.max(ck_row, fx.Int32(0))) * i64_ck_row_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
+                        ck_r = _fp(
+                            arg_ck
+                            + fx.Int64(fx.max(ck_row, fx.Int32(0))) * i64_ck_row_bytes
+                            + fx.Int64(h) * STATE_BYTES,
+                            STATE_BYTES,
+                        )
                         for kt in range_constexpr(8):
-                            buffer_ops.buffer_store(s_new[kt], ck_r, (16 * vs0 + l16) * D + 16 * kt + 4 * qg, mask=hit)
+                            buffer_ops.buffer_store(
+                                s_new[kt],
+                                ck_r,
+                                (16 * vs0 + l16) * D + 16 * kt + 4 * qg,
+                                mask=hit,
+                            )
                         sched_barrier()
                     results = yield [fx.as_ir_value(x) for x in s_new]
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                dst_r = _fp(arg_state + fx.Int64(slot) * i64_slot_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
+                dst_r = _fp(
+                    arg_state
+                    + fx.Int64(slot) * i64_slot_bytes
+                    + fx.Int64(h) * STATE_BYTES,
+                    STATE_BYTES,
+                )
                 for kt in range_constexpr(8):
-                    buffer_ops.buffer_store(Vec(results[kt]), dst_r, (16 * vs0 + l16) * D + 16 * kt + 4 * qg)
+                    buffer_ops.buffer_store(
+                        Vec(results[kt]), dst_r, (16 * vs0 + l16) * D + 16 * kt + 4 * qg
+                    )
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
                 barrier()
             else:
@@ -270,27 +415,48 @@ def walk_body(
                     st = (c % 2) * 2
                     for i in range_constexpr(npw):
                         j = fx.min(hw + i * NHELP, fx.Int32(15))
-                        _dma_piece_so(rec_r, lds_base + st * SLOT + j * 1024, RECORD_W + j * 1024 + lane16, so(c))
+                        _dma_piece_so(
+                            rec_r,
+                            lds_base + st * SLOT + j * 1024,
+                            RECORD_W + j * 1024 + lane16,
+                            so(c),
+                        )
                     sched_barrier()
 
                 def dma_k(c):
                     st = (c % 2) * 2 + 1
                     for i in range_constexpr(npk):
                         j = fx.min(hw + i * NHELP, fx.Int32(16))
-                        blk = (j < 16).select(j * 1024 + RECORD_KGT, fx.Int32(RECORD_DEC))
-                        _dma_piece_so(rec_r, lds_base + st * SLOT + j * 1024, blk + lane16, so(c))
+                        blk = (j < 16).select(
+                            j * 1024 + RECORD_KGT, fx.Int32(RECORD_DEC)
+                        )
+                        _dma_piece_so(
+                            rec_r, lds_base + st * SLOT + j * 1024, blk + lane16, so(c)
+                        )
                     sched_barrier()
 
                 def dma_u(c):
                     for p in range_constexpr(npu):
                         pj = fx.min(hw + NHELP * p, fx.Int32(2 * NSLICE - 1))
-                        _dma_piece_so(rec_r, lds_base + U_BASE + (c % 2) * (NSLICE * 2048) + pj * 1024, RECORD_U + 2048 * (sg * NSLICE) + pj * 1024 + lane16, so(c))
+                        _dma_piece_so(
+                            rec_r,
+                            lds_base + U_BASE + (c % 2) * (NSLICE * 2048) + pj * 1024,
+                            RECORD_U + 2048 * (sg * NSLICE) + pj * 1024 + lane16,
+                            so(c),
+                        )
                     sched_barrier()
 
                 if const_expr(fl):
                     for c_ in range_constexpr(2):
-                        spin_until(f_r, f1_idx(fx.Int32(c_)), fx.Int32(c_) < nch, flag_ready(f_r, f1_idx(fx.Int32(c_)), fx.Int32(c_) < nch))
-                    dma_flag(f_r, fsl(fx.Int32(2)), f1_idx(fx.Int32(2)), fx.Int32(2) < nch)
+                        spin_until(
+                            f_r,
+                            f1_idx(fx.Int32(c_)),
+                            fx.Int32(c_) < nch,
+                            flag_ready(f_r, f1_idx(fx.Int32(c_)), fx.Int32(c_) < nch),
+                        )
+                    dma_flag(
+                        f_r, fsl(fx.Int32(2)), f1_idx(fx.Int32(2)), fx.Int32(2) < nch
+                    )
                     sched_barrier()
                 dma_w(fx.Int32(0))
                 dma_u(fx.Int32(0))
@@ -303,9 +469,13 @@ def walk_body(
                     sched_barrier()
                     if const_expr(fl):
                         if (hw == 0) & (lane == 0):
-                            buffer_ops.buffer_store(fx.Int32(0), f_r, f1_idx(ci), cache_modifier=SC1)
+                            buffer_ops.buffer_store(
+                                fx.Int32(0), f_r, f1_idx(ci), cache_modifier=SC1
+                            )
                         if (hw == 0) & (lane == 0) & (ci >= 2):
-                            buffer_ops.buffer_store(fx.Int32(1), f_r, f2_idx(ci - 2), cache_modifier=SC1)
+                            buffer_ops.buffer_store(
+                                fx.Int32(1), f_r, f2_idx(ci - 2), cache_modifier=SC1
+                            )
                     if const_expr(fl):
                         dma_flag(f_r, fsl(ci + 3), f1_idx(ci + 3), (ci + 3) < nch)
                         sched_barrier()
@@ -321,9 +491,13 @@ def walk_body(
                 barrier()
                 if const_expr(fl):
                     if (hw == 0) & (lane == 0) & (nch >= 2):
-                        buffer_ops.buffer_store(fx.Int32(1), f_r, f2_idx(nch - 2), cache_modifier=SC1)
+                        buffer_ops.buffer_store(
+                            fx.Int32(1), f_r, f2_idx(nch - 2), cache_modifier=SC1
+                        )
                     if (hw == 0) & (lane == 0):
-                        buffer_ops.buffer_store(fx.Int32(1), f_r, f2_idx(nch - 1), cache_modifier=SC1)
+                        buffer_ops.buffer_store(
+                            fx.Int32(1), f_r, f2_idx(nch - 1), cache_modifier=SC1
+                        )
 
 
 @launcher
@@ -352,11 +526,45 @@ def compile_walk(ckpt: bool = False, ts: bool = False):
         arg_ckrow: fx.Int64,
         arg_ts: fx.Int64,
     ):
-        touch_args(arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_sb, i32_npairs, arg_ck,
-                   i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_ts)
+        touch_args(
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_sb,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            arg_ts,
+        )
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        walk_body(fx.Int32(fx.ptrtoint(smem.buf.ptr)), fx.block_idx.x, ckpt, arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has,
-                  arg_cu, arg_choff, arg_sb, i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, None, arg_ts if ts else None)
+        walk_body(
+            fx.Int32(fx.ptrtoint(smem.buf.ptr)),
+            fx.block_idx.x,
+            ckpt,
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_sb,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            None,
+            arg_ts if ts else None,
+        )
 
     @flyc.jit
     def launch(
@@ -377,7 +585,26 @@ def compile_walk(ckpt: bool = False, ts: bool = False):
         arg_ts: fx.Int64,
         stream: fx.Stream,
     ):
-        kernel(arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_sb, i32_npairs, arg_ck,
-               i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_ts).launch(grid=(((i32_npairs + 7) // 8) * UNIT, 1, 1), block=(256, 1, 1), stream=stream)
+        kernel(
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_sb,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            arg_ts,
+        ).launch(
+            grid=(((i32_npairs + 7) // 8) * UNIT, 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
 
     return launch

@@ -4,9 +4,10 @@
 one wave (two columns a lane)."""
 
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr.typing import T
+
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
 
 from .common import f32, maxnum, pk_bf16, pow2_exponent, pow2_pair, row_max, wave_sum
 
@@ -50,7 +51,9 @@ def ld16(rsrc, off):
 
 def key_load(lane, kr, lw, lb):
     """The wave's operands: the key pair of ``lane`` (``kr`` at the row), LayerNorm weight and bias pairs."""
-    ld = lambda r: fx.Int32(buffer_ops.buffer_load(r, lane, vec_width=1, dtype=fx.Int32))  # noqa: E731
+    ld = lambda r: fx.Int32(
+        buffer_ops.buffer_load(r, lane, vec_width=1, dtype=fx.Int32)
+    )  # noqa: E731
     return ld(kr), ld(lw), ld(lb)
 
 
@@ -75,7 +78,13 @@ def key_store(lane, ops, eps, slot, ok, cache_addr, page_b):
         cache_addr + fx.Int64(slot // 64) * page_b, num_records_bytes=PAGE_BYTES
     )
     grp = lane // 16
-    buffer_ops.buffer_store(byte.to(fx.Int8), cr, grp * 1024 + off * 16 + lane % 16, mask=ok, offset_is_bytes=True)
+    buffer_ops.buffer_store(
+        byte.to(fx.Int8),
+        cr,
+        grp * 1024 + off * 16 + lane % 16,
+        mask=ok,
+        offset_is_bytes=True,
+    )
     buffer_ops.buffer_store(
         e.to(fx.Int8),
         cr,

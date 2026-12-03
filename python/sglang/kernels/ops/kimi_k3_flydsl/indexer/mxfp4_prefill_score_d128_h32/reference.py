@@ -33,31 +33,39 @@ def dequant_fp4(packed: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     val = torch.where(vals >= 8, -mag, mag)
     g = exponent.shape[-1]
     scale = torch.exp2(exponent.float() - 127.0)
-    return (val.reshape(*val.shape[:-1], g, 32) * scale[..., None]).reshape(*val.shape[:-1], 32 * g)
+    return (val.reshape(*val.shape[:-1], g, 32) * scale[..., None]).reshape(
+        *val.shape[:-1], 32 * g
+    )
 
 
 def dequant_queries(q_payload: torch.Tensor, q_scale: torch.Tensor) -> torch.Tensor:
     rows, heads, _ = q_payload.shape
-    exp = q_scale[:, 0, :, :, :heads // 16]  # [rows, g=4, l=16, m]
+    exp = q_scale[:, 0, :, :, : heads // 16]  # [rows, g=4, l=16, m]
     exp = exp.permute(0, 3, 2, 1).reshape(rows, heads, 4)  # head = 16 * m + l
     return dequant_fp4(q_payload.view(rows, heads, 4, 16).reshape(rows, heads, 64), exp)
 
 
 def dequant_keys(key_payload: torch.Tensor, key_scale: torch.Tensor) -> torch.Tensor:
     pages = key_payload.shape[0]
-    packed = key_payload[:, 0].permute(0, 2, 1, 3).reshape(pages, 64, 64)  # [page, s, g * 16 + byte]
+    packed = (
+        key_payload[:, 0].permute(0, 2, 1, 3).reshape(pages, 64, 64)
+    )  # [page, s, g * 16 + byte]
     s = torch.arange(64, device=key_scale.device)
     exp = key_scale[:, 0][:, :, 4 * (s % 16) + s // 16].permute(0, 2, 1)  # [page, s, g]
     return dequant_fp4(packed, exp).reshape(pages * 64, 128)
 
 
-def reference_logits(q_payload, q_scale, weights, key_payload, key_scale, ks, ke, weight_scale):
+def reference_logits(
+    q_payload, q_scale, weights, key_payload, key_scale, ks, ke, weight_scale
+):
     """fp32 logits [rows, pages * 64]; positions outside each row's window are NaN."""
     rows = q_payload.shape[0]
     q = dequant_queries(q_payload, q_scale)
     k = dequant_keys(key_payload, key_scale)
     w = weights.float() * weight_scale
-    out = torch.full((rows, k.shape[0]), float("nan"), dtype=torch.float32, device=q.device)
+    out = torch.full(
+        (rows, k.shape[0]), float("nan"), dtype=torch.float32, device=q.device
+    )
     for r in range(rows):
         lo, hi = int(ks[r]), int(ke[r])
         if hi > lo:

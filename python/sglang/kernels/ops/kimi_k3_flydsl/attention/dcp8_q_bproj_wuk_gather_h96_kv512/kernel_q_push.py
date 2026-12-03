@@ -26,11 +26,13 @@ loopback of the tests."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
-from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
+
 from . import fp8q
 from .flags import (
     DATA_OFF,
@@ -45,14 +47,16 @@ from .flags import (
     spin_from,
     ticket_add,
 )
-from .kernel_qb import KSTEPS, N, NT, PAD
-from .kernel_wuk import GROUPS, KS, L, OW, P, QW, SYS
+from .kernel_qb import KSTEPS, NT, PAD, N
+from .kernel_wuk import GROUPS, KS, OW, QW, SYS, L, P
 from .ops import mfma, mfma_stub, now, pk_bf16
 
 NTHR = 256
 NW = 4
 ROW16 = 25
-PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}}
+PRELOAD_HINTS = {
+    "llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}
+}
 
 
 def grid_q_push(nt1, nsplit, heads=96, nw=4):
@@ -61,7 +65,9 @@ def grid_q_push(nt1, nsplit, heads=96, nw=4):
 
 
 @launcher
-def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=96, nw=4, stag=0, lay=1):
+def compile_q_push(
+    nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=96, nw=4, stag=0, lay=1
+):
     """nt1: 16-column tiles of a producer's block; nsplit: producer workgroups per column block (each takes every
     nsplit-th token tile; ``ceil(ncb / 8) nsplit <= 32`` keeps a block's workgroups on one XCD's CUs); mmax: the row bound
     of the variant (a multiple of 16); fp8out: 0 bf16 out, 1 fp8 record only, 2 both; heads: consumer heads (96; 12 only
@@ -133,11 +139,15 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
         bases = (b0, b1, b2, b3, b4, b5, b6, b7)
         mine = sel8(me, bases)
         sr = buffer_ops.create_buffer_resource_from_addr(state, num_records_bytes=16)
-        epoch = fx.Int32(buffer_ops.buffer_load(sr, 0, vec_width=1, dtype=fx.Int32, is_scalar=True))
+        epoch = fx.Int32(
+            buffer_ops.buffer_load(sr, 0, vec_width=1, dtype=fx.Int32, is_scalar=True)
+        )
         par = DATA_OFF + fx.Int64(epoch & 1) * Q_AREA
         atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
         sm = fx.SharedAllocator().allocate(Shared).peek()
-        dr = buffer_ops.create_buffer_resource_from_addr(dbg, num_records_bytes=65536 * 64)
+        dr = buffer_ops.create_buffer_resource_from_addr(
+            dbg, num_records_bytes=65536 * 64
+        )
         ntb_rt = (rows + 15) // 16
         ip = fx.recast_iter(fx.Int32, sm.m.ptr)
 
@@ -146,7 +156,10 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                 t_ = now()
                 if tx == 0:
                     buffer_ops.buffer_store(
-                        Vec.from_elements([t_.to(fx.Int32), (t_ >> fx.Int64(32)).to(fx.Int32)], fx.Int32),
+                        Vec.from_elements(
+                            [t_.to(fx.Int32), (t_ >> fx.Int64(32)).to(fx.Int32)],
+                            fx.Int32,
+                        ),
                         dr,
                         bid * 16 + 2 * k,
                     )
@@ -159,17 +172,24 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
         cb = xc + 8 * kk
         if cb < ncb:
             if (bid == 0) & (tx < 8):
-                flag_store(sel8(tx, bases) + FREE_OFF + fx.Int64(me * (LINE * 4)), epoch + 1)
+                flag_store(
+                    sel8(tx, bases) + FREE_OFF + fx.Int64(me * (LINE * 4)), epoch + 1
+                )
             ffree = flag_read(mine + FREE_OFF + fx.Int64((tx % 8) * (LINE * 4)))
             vp = fx.logical_divide(
                 fx.make_view(ip, fx.make_layout(NW * 16 * (cols + PAD), 1)),
                 fx.make_layout(4, 1),
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(w_qb, num_records_bytes=N * 1536 * 2)
-            xr = buffer_ops.create_buffer_resource_from_addr(x, num_records_bytes=fx.Int64(rows) * fx.Int64(sx * 2))
+            wr = buffer_ops.create_buffer_resource_from_addr(
+                w_qb, num_records_bytes=N * 1536 * 2
+            )
+            xr = buffer_ops.create_buffer_resource_from_addr(
+                x, num_records_bytes=fx.Int64(rows) * fx.Int64(sx * 2)
+            )
             dsts = [
                 buffer_ops.create_buffer_resource_from_addr(
-                    bases[p] + par, num_records_bytes=Q_AREA if lay else fx.Int64(rows) * (96 * QW * 2)
+                    bases[p] + par,
+                    num_records_bytes=Q_AREA if lay else fx.Int64(rows) * (96 * QW * 2),
                 )
                 for p in range_constexpr(8)
             ]
@@ -184,7 +204,9 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         Vec(
                             buffer_ops.buffer_load(
                                 xr,
-                                tok * (sx // 2) + (wave * wsteps + s) * 16 + (lane // 16) * 4,
+                                tok * (sx // 2)
+                                + (wave * wsteps + s) * 16
+                                + (lane // 16) * 4,
                                 vec_width=4,
                                 dtype=fx.Int32,
                                 mask=(tok < rows) & (tb < ntb_rt),
@@ -202,7 +224,8 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         else Vec(
                             buffer_ops.buffer_load(
                                 wr,
-                                ((cb * nt1 + t) * KSTEPS + wave * wsteps + s) * 256 + lane * 4,
+                                ((cb * nt1 + t) * KSTEPS + wave * wsteps + s) * 256
+                                + lane * 4,
                                 vec_width=4,
                                 dtype=fx.Int32,
                             )
@@ -223,11 +246,27 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                     for t in range_constexpr(nt1):
                         tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                         tmp.store(acc[t].bitcast(fx.Int32))
-                        fx.copy(atom, tmp, fx.slice(vp, (None, (wave * 16 + lane % 16) * row4a + t * 4 + lane // 16)))
+                        fx.copy(
+                            atom,
+                            tmp,
+                            fx.slice(
+                                vp,
+                                (
+                                    None,
+                                    (wave * 16 + lane % 16) * row4a
+                                    + t * 4
+                                    + lane // 16,
+                                ),
+                            ),
+                        )
                     if u == 0:
                         stamp(1)
                         if const_expr(heads == 96) and tx < 8:
-                            spin_from(mine + FREE_OFF + fx.Int64(tx * (LINE * 4)), epoch, ffree)
+                            spin_from(
+                                mine + FREE_OFF + fx.Int64(tx * (LINE * 4)),
+                                epoch,
+                                ffree,
+                            )
                         if const_expr(stag > 0):
                             sn = fx.Int32(0)
                             while sn < jj * stag:
@@ -250,19 +289,37 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         sums = [None] * 8
                         for w in range_constexpr(NW):
                             for h in range_constexpr(2):
-                                tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                                fx.copy(atom, fx.slice(vp, (None, (w * 16 + tk) * row4a + ch * 2 + h)), tmp)
+                                tmp = fx.make_rmem_tensor(
+                                    fx.make_layout(4, 1), fx.Int32
+                                )
+                                fx.copy(
+                                    atom,
+                                    fx.slice(
+                                        vp, (None, (w * 16 + tk) * row4a + ch * 2 + h)
+                                    ),
+                                    tmp,
+                                )
                                 v = Vec(tmp.load()).bitcast(fx.Float32)
                                 for e in range_constexpr(4):
                                     a = fx.Float32(v[e])
-                                    sums[h * 4 + e] = a if w == 0 else sums[h * 4 + e] + a
+                                    sums[h * 4 + e] = (
+                                        a if w == 0 else sums[h * 4 + e] + a
+                                    )
                         packed = Vec.from_elements(
-                            [pk_bf16(sums[2 * q], sums[2 * q + 1]) for q in range_constexpr(4)], fx.Int32
+                            [
+                                pk_bf16(sums[2 * q], sums[2 * q + 1])
+                                for q in range_constexpr(4)
+                            ],
+                            fx.Int32,
                         )
                         if const_expr(lay):
-                            doff = (((me * 16 + tb) * 144 + cb * nt1 + ch2) * 16 + tk) * 8 + (item % 2) * 4
+                            doff = (
+                                ((me * 16 + tb) * 144 + cb * nt1 + ch2) * 16 + tk
+                            ) * 8 + (item % 2) * 4
                         else:
-                            doff = tok * (96 * 96) + me * 1152 + cb * (cols // 2) + ch * 4
+                            doff = (
+                                tok * (96 * 96) + me * 1152 + cb * (cols // 2) + ch * 4
+                            )
                         for p in range_constexpr(8):
                             buffer_ops.buffer_store(packed, dsts[p], doff, mask=live)
                     fx.rocdl.s_waitcnt(vmcnt=0)
@@ -270,7 +327,12 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                     if u == 0:
                         stamp(4)
                     if tx < 8:
-                        flag_store(sel8(tx, bases) + READY_OFF + fx.Int64((me * WORDS + tb * ncb + cb) * 4), epoch + 1)
+                        flag_store(
+                            sel8(tx, bases)
+                            + READY_OFF
+                            + fx.Int64((me * WORDS + tb * ncb + cb) * 4),
+                            epoch + 1,
+                        )
                     stamp(5 if u == 0 else 2)
                 xcur = xnext if xnext is not None else xcur
         if (bid >= cbase) & (bid < cbase + ncons):
@@ -280,11 +342,16 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                 fx.make_view(ip, fx.make_layout(ntb * 16 * ROW16 * 4, 1)),
                 fx.make_layout(4, 1),
             )
-            wr2 = buffer_ops.create_buffer_resource_from_addr(w_uk, num_records_bytes=96 * L * P * 2)
-            gq = buffer_ops.create_buffer_resource_from_addr(
-                mine + par, num_records_bytes=Q_AREA if lay else fx.Int64(rows) * (96 * QW * 2)
+            wr2 = buffer_ops.create_buffer_resource_from_addr(
+                w_uk, num_records_bytes=96 * L * P * 2
             )
-            dst = buffer_ops.create_buffer_resource_from_addr(out, num_records_bytes=fx.Int64(rows) * (96 * OW * 2))
+            gq = buffer_ops.create_buffer_resource_from_addr(
+                mine + par,
+                num_records_bytes=Q_AREA if lay else fx.Int64(rows) * (96 * QW * 2),
+            )
+            dst = buffer_ops.create_buffer_resource_from_addr(
+                out, num_records_bytes=fx.Int64(rows) * (96 * OW * 2)
+            )
             dst8 = buffer_ops.create_buffer_resource_from_addr(
                 out8, num_records_bytes=fx.Int64(rows) * (96 * fp8q.RECORD)
             )
@@ -298,7 +365,8 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         else Vec(
                             buffer_ops.buffer_load(
                                 wr2,
-                                (((h * GROUPS + grp) * 4 + jt) * KS + s) * 256 + lane * 4,
+                                (((h * GROUPS + grp) * 4 + jt) * KS + s) * 256
+                                + lane * 4,
                                 vec_width=4,
                                 dtype=fx.Int32,
                                 cache_modifier=NT,
@@ -306,12 +374,18 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         )
                     )
             stamp(3)
+
             def compute_tile(ti):
                 bq = []
                 for s in range_constexpr(KS):
                     tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                     fx.copy(
-                        atom, fx.slice(v16, (None, (ti * 16 + lane % 16) * ROW16 + s * 4 + lane // 16)), tmp
+                        atom,
+                        fx.slice(
+                            v16,
+                            (None, (ti * 16 + lane % 16) * ROW16 + s * 4 + lane // 16),
+                        ),
+                        tmp,
                     )
                     bq.append(Vec(tmp.load()))
                 tok = ti * 16 + lane % 16
@@ -321,13 +395,20 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         accs[jt] = mac(aw[jt * KS + s], bq[s], accs[jt])
                 packed = []
                 for jt in range_constexpr(4):
-                    packed += [pk_bf16(accs[jt][2 * z], accs[jt][2 * z + 1]) for z in range_constexpr(2)]
+                    packed += [
+                        pk_bf16(accs[jt][2 * z], accs[jt][2 * z + 1])
+                        for z in range_constexpr(2)
+                    ]
                 if const_expr(fp8out != 1):
                     for z in range_constexpr(2):
                         buffer_ops.buffer_store(
                             Vec.from_elements(packed[4 * z : 4 * z + 4], fx.Int32),
                             dst,
-                            tok * (96 * OW // 2) + h * (OW // 2) + grp * 32 + z * 16 + (lane // 16) * 4,
+                            tok * (96 * OW // 2)
+                            + h * (OW // 2)
+                            + grp * 32
+                            + z * 16
+                            + (lane // 16) * 4,
                             mask=tok < rows,
                         )
                 if const_expr(fp8out != 0):
@@ -350,13 +431,27 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         for d in packed[4 * z : 4 * z + 4]:
                             xs += list(fp8q.bf16_pair(d))
                         hi, lo = fp8q.quant(xs, inv)
-                        off_hi = rec * (fp8q.RECORD // 4) + (grp * 64 + z * 32 + (lane // 16) * 8) // 4
-                        buffer_ops.buffer_store(Vec.from_elements(hi, fx.Int32), dst8, off_hi, mask=tok < rows)
+                        off_hi = (
+                            rec * (fp8q.RECORD // 4)
+                            + (grp * 64 + z * 32 + (lane // 16) * 8) // 4
+                        )
                         buffer_ops.buffer_store(
-                            Vec.from_elements(lo, fx.Int32), dst8, off_hi + fp8q.Q_LO // 4, mask=tok < rows
+                            Vec.from_elements(hi, fx.Int32),
+                            dst8,
+                            off_hi,
+                            mask=tok < rows,
+                        )
+                        buffer_ops.buffer_store(
+                            Vec.from_elements(lo, fx.Int32),
+                            dst8,
+                            off_hi + fp8q.Q_LO // 4,
+                            mask=tok < rows,
                         )
                     if (wave % 2 == 0) & (lane < 16) & (tok < rows):
-                        fp8q.store_byte(s_b, dst8, rec * fp8q.RECORD + fp8q.Q_SCALE + grp // 2)
+                        fp8q.store_byte(
+                            s_b, dst8, rec * fp8q.RECORD + fp8q.Q_SCALE + grp // 2
+                        )
+
             def copy_pe(ti):
                 if tx < 128:
                     tk = tx // 8
@@ -365,19 +460,31 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                     live = (gt < rows) & ((gt % nsl) == sl)
                     if live:
                         tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        fx.copy(atom, fx.slice(v16, (None, (ti * 16 + tk) * ROW16 + 16 + ch)), tmp)
+                        fx.copy(
+                            atom,
+                            fx.slice(v16, (None, (ti * 16 + tk) * ROW16 + 16 + ch)),
+                            tmp,
+                        )
                         if const_expr(fp8out != 1):
                             buffer_ops.buffer_store(
-                                Vec(tmp.load()), dst, gt * (96 * OW // 2) + h * (OW // 2) + 256 + ch * 4, mask=live
+                                Vec(tmp.load()),
+                                dst,
+                                gt * (96 * OW // 2) + h * (OW // 2) + 256 + ch * 4,
+                                mask=live,
                             )
                         if const_expr(fp8out != 0):
                             buffer_ops.buffer_store(
                                 Vec(tmp.load()),
                                 dst8,
-                                (gt * 96 + h) * (fp8q.RECORD // 4) + fp8q.Q_ROPE // 4 + ch * 4,
+                                (gt * 96 + h) * (fp8q.RECORD // 4)
+                                + fp8q.Q_ROPE // 4
+                                + ch * 4,
                                 mask=live,
                             )
-            rd_base = mine + READY_OFF + fx.Int64(((h // 12) * WORDS + (h % 12) * ncbh) * 4)
+
+            rd_base = (
+                mine + READY_OFF + fx.Int64(((h // 12) * WORDS + (h % 12) * ncbh) * 4)
+            )
             done = fx.Int32(full) - ((fx.Int32(1) << ntb_rt) - 1)
             first = True
 
@@ -385,9 +492,18 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                 todo = fx.Int32(0)
                 while todo == 0:
                     if tx < ntb * ncbh:
-                        v = flag_read(rd_base + fx.Int64(((tx // ncbh) * ncb + tx % ncbh) * 4))
+                        v = flag_read(
+                            rd_base + fx.Int64(((tx // ncbh) * ncb + tx % ncbh) * 4)
+                        )
                         fx.ptr_store(
-                            Vec.from_elements([((v - (epoch + 1)) >= 0).select(fx.Int32(1), fx.Int32(0))], fx.Int32),
+                            Vec.from_elements(
+                                [
+                                    ((v - (epoch + 1)) >= 0).select(
+                                        fx.Int32(1), fx.Int32(0)
+                                    )
+                                ],
+                                fx.Int32,
+                            ),
                             ip + (okb + tx),
                         )
                     fx.gpu.barrier()
@@ -395,9 +511,14 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                     for ti in range_constexpr(ntb):
                         arr = fx.Int32(1)
                         for w in range_constexpr(ncbh):
-                            pv = fx.ptr_load(ip + (okb + ti * ncbh + w), result_type=Vec.make_type(1, fx.Int32))
+                            pv = fx.ptr_load(
+                                ip + (okb + ti * ncbh + w),
+                                result_type=Vec.make_type(1, fx.Int32),
+                            )
                             arr = arr & Vec(pv)[0]
-                        nt_ = nt_ | (((done >> ti) & 1) == 0).select(arr << ti, fx.Int32(0))
+                        nt_ = nt_ | (((done >> ti) & 1) == 0).select(
+                            arr << ti, fx.Int32(0)
+                        )
                     todo = fx.Int32(fx.rocdl.readfirstlane(T.i32, nt_))
                     fx.gpu.barrier()
                 if first:
@@ -411,10 +532,16 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         item = tx + r * NTHR
                         if const_expr(lay):
                             tk = (item % 32) // 2
-                            goff = (((h // 12) * 16 + ti) * 144 + (h % 12) * 12) * 128 + item * 4
+                            goff = (
+                                ((h // 12) * 16 + ti) * 144 + (h % 12) * 12
+                            ) * 128 + item * 4
                         else:
                             tk = item // 24
-                            goff = (ti * 16 + tk) * (96 * QW // 2) + h * (QW // 2) + (item % 24) * 4
+                            goff = (
+                                (ti * 16 + tk) * (96 * QW // 2)
+                                + h * (QW // 2)
+                                + (item % 24) * 4
+                            )
                         loaded.append(
                             Vec(
                                 buffer_ops.buffer_load(
@@ -440,7 +567,11 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
                         if on & (item < 384) & (ti * 16 + tk < rows):
                             tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                             tmp.store(loaded[ti * nrl + r])
-                            fx.copy(atom, tmp, fx.slice(v16, (None, (ti * 16 + tk) * ROW16 + c)))
+                            fx.copy(
+                                atom,
+                                tmp,
+                                fx.slice(v16, (None, (ti * 16 + tk) * ROW16 + c)),
+                            )
                 fx.gpu.barrier()
                 stamp(4)
                 for ti in range_constexpr(ntw):
@@ -484,8 +615,28 @@ def compile_q_push(nt1, nsplit, mmax, timing=False, skeleton=0, fp8out=0, heads=
         stream: fx.Stream,
     ):
         kernel(
-            x, sx, w_qb, w_uk, out, out8, rows, b0, b1, b2, b3, b4, b5, b6, b7, me, state, dbg,
-            value_attrs={"rocdl.waves_per_eu": 2, "rocdl.flat_work_group_size": f"{NTHR},{NTHR}"},
+            x,
+            sx,
+            w_qb,
+            w_uk,
+            out,
+            out8,
+            rows,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            me,
+            state,
+            dbg,
+            value_attrs={
+                "rocdl.waves_per_eu": 2,
+                "rocdl.flat_work_group_size": f"{NTHR},{NTHR}",
+            },
         ).launch(grid=(fx.Int64(ncta), 1, 1), block=(NTHR, 1, 1), stream=stream)
 
     launch_push2.compile_hints = PRELOAD_HINTS

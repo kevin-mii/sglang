@@ -125,11 +125,11 @@ def _to_i32_offset(offset: ir.Value) -> ir.Value:
     narrower ints (sign-extend). Lets callers pass fx.Int64 offsets (element or
     byte) without hitting the ``index_cast i64<->i32`` incompatibility.
     """
-    ot = offset.type
-    if isinstance(ot, ir.IntegerType):
-        if ot.width == 32:
+    off_ty = offset.type
+    if isinstance(off_ty, ir.IntegerType):
+        if off_ty.width == 32:
             return offset
-        if ot.width > 32:
+        if off_ty.width > 32:
             return _unwrap_value(std_arith.TruncIOp(T.i32(), offset).result)
         return _unwrap_value(std_arith.ExtSIOp(T.i32(), offset).result)
     return _unwrap_value(std_arith.IndexCastOp(T.i32(), offset).result)

@@ -15,10 +15,9 @@ load is one coalesced 16-byte read and AITER's tie rank (the lane's DPP-tree pri
 3. with more than 64 candidates (a plateau of exact ties) the slow path takes over: each lane sorts its 16 keys, 16 rounds
    pop the wave-wide maximum until 16 are consumed, and the ties at the 16th key are chosen by tie rank.
 """
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
-from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
@@ -26,15 +25,31 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
+
 E, TOPK, NQ, EPL = 896, 16, 4, 16
 RANK_UNROLL = 32  # candidates ranked per loop step (all loads first: the step costs one LDS latency)
 MAXC = 64  # candidates the fast path ranks; one LDS slot each
 SENTINELS = RANK_UNROLL  # slots after the candidates holding key 0, so a rank step never reads past them
-DUMMY0 = MAXC + SENTINELS  # the slots the unselected elements write to: one per lane (a slot shared by the lanes would
+DUMMY0 = (
+    MAXC + SENTINELS
+)  # the slots the unselected elements write to: one per lane (a slot shared by the lanes would
 ENT_SLOTS = DUMMY0 + 64  # serialise every store on the LDS bank)
-ENT_WORDS = ENT_SLOTS * 4  # LDS words per wave: per slot (tie term, key, sigmoid bits, expert)
-LDS_WORDS = {"ent": ENT_WORDS, "osig": TOPK + 1, "oid": TOPK + 1, "tie": 64, "tex": 64, "tmask": 64}
-PRELOAD_HINTS = {"llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}}
+ENT_WORDS = (
+    ENT_SLOTS * 4
+)  # LDS words per wave: per slot (tie term, key, sigmoid bits, expert)
+LDS_WORDS = {
+    "ent": ENT_WORDS,
+    "osig": TOPK + 1,
+    "oid": TOPK + 1,
+    "tie": 64,
+    "tex": 64,
+    "tmask": 64,
+}
+PRELOAD_HINTS = {
+    "llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}
+}
 DPP_TREE = (0xB1, 0x4E, 0x141, 0x140, 0x142, 0x143)
 NEG_LOG2E = -1.44269504088896340736
 
@@ -45,7 +60,11 @@ def _ir(v):
 
 def _dpp(v, ctrl, row_mask=0xF):
     """DPP move; a lane without a source reads 0 (the identity of the unsigned max and of the sum it feeds)."""
-    return fx.Uint32(_rocdl_ops.update_dpp(T.i32, _ir(fx.Int32(0)), _ir(v), ctrl, row_mask, 0xF, True))
+    return fx.Uint32(
+        _rocdl_ops.update_dpp(
+            T.i32, _ir(fx.Int32(0)), _ir(v), ctrl, row_mask, 0xF, True
+        )
+    )
 
 
 def _scan(x):
@@ -89,7 +108,6 @@ def _lane_rank(lane):
     return ((~lane) & 0x38) | bit2 | low2
 
 
-
 from types import SimpleNamespace
 
 
@@ -101,9 +119,24 @@ def topk_q_scores(pr, br, lane, tok, i32_m, ks, slab_cm, q):
     """Group ``q`` (an int or a wave-uniform Int32: the experts 256 q + 4 lane + j): the ``ks`` slab vectors summed in slice
     order, then ``topk_q_keys``. Returns [(sigmoid, key)] for j = 0..3."""
     dynamic = not isinstance(q, int)
-    valid = ((q != NQ - 1) | (lane < 32)) if dynamic else ((lane < 32) if q == NQ - 1 else None)
-    parts = [Vec(buffer_ops.buffer_load(pr, (s * i32_m + tok) * E + 256 * q + 4 * lane, vec_width=4, dtype=fx.Float32,
-                                        mask=valid, cache_modifier=slab_cm)) for s in range_constexpr(ks)]
+    valid = (
+        ((q != NQ - 1) | (lane < 32))
+        if dynamic
+        else ((lane < 32) if q == NQ - 1 else None)
+    )
+    parts = [
+        Vec(
+            buffer_ops.buffer_load(
+                pr,
+                (s * i32_m + tok) * E + 256 * q + 4 * lane,
+                vec_width=4,
+                dtype=fx.Float32,
+                mask=valid,
+                cache_modifier=slab_cm,
+            )
+        )
+        for s in range_constexpr(ks)
+    ]
     acc = parts[0]
     for s in range_constexpr(1, ks):
         acc = acc + parts[s]
@@ -114,13 +147,23 @@ def topk_q_keys(acc, br, lane, q, bv=None):
     """Group ``q``'s summed logits ``acc`` (a vector of 4 fp32 per lane): AITER's sigmoid (rcp(1 + exp2(-log2(e) x)), the
     product in double), the biased score and its order-preserving unsigned key. Returns [(sigmoid, key)] for j = 0..3."""
     dynamic = not isinstance(q, int)
-    valid = ((q != NQ - 1) | (lane < 32)) if dynamic else ((lane < 32) if q == NQ - 1 else None)
+    valid = (
+        ((q != NQ - 1) | (lane < 32))
+        if dynamic
+        else ((lane < 32) if q == NQ - 1 else None)
+    )
     if bv is None:
-        bv = Vec(buffer_ops.buffer_load(br, 256 * q + 4 * lane, vec_width=4, dtype=fx.Float32, mask=valid))
+        bv = Vec(
+            buffer_ops.buffer_load(
+                br, 256 * q + 4 * lane, vec_width=4, dtype=fx.Float32, mask=valid
+            )
+        )
     out = []
     for j in range_constexpr(4):
         y = (fx.Float32(acc[j]).to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
-        y = (y > -126.0).select(y, fx.Float32(-126.0))  # exp2f's denormal range only ever rounds 1 + e to 1
+        y = (y > -126.0).select(
+            y, fx.Float32(-126.0)
+        )  # exp2f's denormal range only ever rounds 1 + e to 1
         e = fx.Float32(_rocdl_ops.exp2(T.f32, _ir(y)))
         sg = fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + e))
         u = (sg + fx.Float32(bv[j])).bitcast(fx.Int32)
@@ -166,7 +209,10 @@ def _ent_addr(smem, wv, slot):
 def _entry(st_key, tie_rank, sig, expert):
     """A candidate's LDS entry (16 bytes): the 64-bit order key (the score key above 0xFFFF - tie rank, so a larger
     key is better), the sigmoid bits and the expert id."""
-    return Vec.from_elements([fx.Int32(0xFFFF) - tie_rank, fx.Int32(st_key), sig.bitcast(fx.Int32), expert], fx.Int32)
+    return Vec.from_elements(
+        [fx.Int32(0xFFFF) - tie_rank, fx.Int32(st_key), sig.bitcast(fx.Int32), expert],
+        fx.Int32,
+    )
 
 
 def topk_fast_write(st, smem, wv, lane):
@@ -174,28 +220,45 @@ def topk_fast_write(st, smem, wv, lane):
     run = st.excl
     for i in range_constexpr(EPL):
         slot = st.cand[i].select(run, fx.Int32(DUMMY0) + lane)
-        ent = _entry(st.key[i], (st.rl << 5) | i, st.sig[i], 256 * (i // 4) + 4 * lane + (i % 4))
+        ent = _entry(
+            st.key[i], (st.rl << 5) | i, st.sig[i], 256 * (i // 4) + 4 * lane + (i % 4)
+        )
         llvm.store(_ir(ent), _lds_ptr(_ent_addr(smem, wv, slot)), alignment=16)
         run = run + st.cand[i].select(fx.Int32(1), fx.Int32(0))
     zero = fx.Int32(0)
-    llvm.store(_ir(Vec.from_elements([zero, zero, zero, zero], fx.Int32)),
-               _lds_ptr(_ent_addr(smem, wv, (lane < SENTINELS).select(st.nc + lane, fx.Int32(DUMMY0) + lane))), alignment=16)
+    llvm.store(
+        _ir(Vec.from_elements([zero, zero, zero, zero], fx.Int32)),
+        _lds_ptr(
+            _ent_addr(
+                smem,
+                wv,
+                (lane < SENTINELS).select(st.nc + lane, fx.Int32(DUMMY0) + lane),
+            )
+        ),
+        alignment=16,
+    )
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     fx.rocdl.sched_barrier(0)
 
 
 def topk_rank_start(st, smem, wv, lane):
     """The lane's own candidate (slot ``lane``)."""
-    own = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(_ent_addr(smem, wv, lane)), alignment=16))
-    st.mykey = fx.Uint64(llvm.bitcast(T.i64, _ir(Vec.from_elements([own[0], own[1]], fx.Int32))))
+    own = Vec(
+        llvm.load(T.vec(4, T.i32), _lds_ptr(_ent_addr(smem, wv, lane)), alignment=16)
+    )
+    st.mykey = fx.Uint64(
+        llvm.bitcast(T.i64, _ir(Vec.from_elements([own[0], own[1]], fx.Int32)))
+    )
     st.mysig = fx.Int32(own[2])
     st.myid = fx.Int32(own[3])
 
 
 def topk_rank_step(rank, e, st, smem, wv):
     """Sixteen more candidates (slots e..e+15) ranked against the lane's own: ``rank`` counts the better ones."""
-    others = [fx.Uint64(llvm.load(T.i64, _lds_ptr(_ent_addr(smem, wv, e + u)), alignment=8))
-              for u in range_constexpr(RANK_UNROLL)]
+    others = [
+        fx.Uint64(llvm.load(T.i64, _lds_ptr(_ent_addr(smem, wv, e + u)), alignment=8))
+        for u in range_constexpr(RANK_UNROLL)
+    ]
     for u in range_constexpr(RANK_UNROLL):
         rank = rank + (others[u] > st.mykey).select(fx.Int32(1), fx.Int32(0))
     return rank
@@ -243,8 +306,16 @@ def topk_slow_select(st):
     for i in range_constexpr(1, EPL):
         nties = nties + tie[i].select(fx.Int32(1), fx.Int32(0))
     total_ties = fx.Int32(fx.rocdl.readlane(T.i32, _scan(nties), fx.Int32(63)))
-    return SimpleNamespace(sig=st.sig, key=key, rl=st.rl, need=need, tie=tie, strict=strict, nties=nties,
-                           total_ties=total_ties)
+    return SimpleNamespace(
+        sig=st.sig,
+        key=key,
+        rl=st.rl,
+        need=need,
+        tie=tie,
+        strict=strict,
+        nties=nties,
+        total_ties=total_ties,
+    )
 
 
 def topk_tie_masks(st, smem, wv, lane):
@@ -269,12 +340,23 @@ def topk_tie_masks(st, smem, wv, lane):
 def topk_slow_out(st, smem, wv, lane):
     """Slow path: select (the larger keys and the ties chosen), rank the 16 selected in LDS and scatter them to their
     slots."""
-    sig, key, strict, tie, need, total_ties, rl = st.sig, st.key, st.strict, st.tie, st.need, st.total_ties, st.rl
+    sig, key, strict, tie, need, total_ties, rl = (
+        st.sig,
+        st.key,
+        st.strict,
+        st.tie,
+        st.need,
+        st.total_ties,
+        st.rl,
+    )
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     fx.rocdl.sched_barrier(0)
     slow_bits = fx.Int32(smem.tmask.ptr[wv * 64 + lane])
     exact = total_ties == need
-    sel = [strict[i] | (exact.select(tie[i], ((slow_bits >> i) & 1) != 0)) for i in range_constexpr(EPL)]
+    sel = [
+        strict[i] | (exact.select(tie[i], ((slow_bits >> i) & 1) != 0))
+        for i in range_constexpr(EPL)
+    ]
 
     nsel = sel[0].select(fx.Int32(1), fx.Int32(0))
     for i in range_constexpr(1, EPL):
@@ -288,16 +370,26 @@ def topk_slow_out(st, smem, wv, lane):
     fx.rocdl.s_waitcnt(lgkmcnt=0)
     fx.rocdl.sched_barrier(0)
 
-    own = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(_ent_addr(smem, wv, lane % TOPK)), alignment=16))
-    mykey = fx.Uint64(llvm.bitcast(T.i64, _ir(Vec.from_elements([own[0], own[1]], fx.Int32))))
+    own = Vec(
+        llvm.load(
+            T.vec(4, T.i32), _lds_ptr(_ent_addr(smem, wv, lane % TOPK)), alignment=16
+        )
+    )
+    mykey = fx.Uint64(
+        llvm.bitcast(T.i64, _ir(Vec.from_elements([own[0], own[1]], fx.Int32)))
+    )
     rank = fx.Int32(0)
     for e in range_constexpr(TOPK):
-        other = fx.Uint64(llvm.load(T.i64, _lds_ptr(_ent_addr(smem, wv, e)), alignment=8))
+        other = fx.Uint64(
+            llvm.load(T.i64, _lds_ptr(_ent_addr(smem, wv, e)), alignment=8)
+        )
         rank = rank + (other > mykey).select(fx.Int32(1), fx.Int32(0))
     return rank, fx.Int32(own[2]), fx.Int32(own[3])
 
 
-def topk_finish(rank, valid, mysig, myid, lane, smem, wv, wr, ir, tok, i32_os, i32_scale):
+def topk_finish(
+    rank, valid, mysig, myid, lane, smem, wv, wr, ir, tok, i32_os, i32_scale
+):
     """The ``valid`` lanes hold distinct ranks 0..: each hands its sigmoid and expert id to LDS slot ``rank``; lanes 0-15
     read their slot, the sum of the 16 sigmoids runs in slot order (lane by lane), and lanes 0-15 write
     ``sigmoid * (scale / sum)``. Returns (expert id, weight) of the lane."""
@@ -312,7 +404,9 @@ def topk_finish(rank, valid, mysig, myid, lane, smem, wv, wr, ir, tok, i32_os, i
     bits = out_sig.bitcast(fx.Int32)
     total = fx.Int32(fx.rocdl.readlane(T.i32, bits, fx.Int32(0))).bitcast(fx.Float32)
     for r in range_constexpr(1, TOPK):
-        total = total + fx.Int32(fx.rocdl.readlane(T.i32, bits, fx.Int32(r))).bitcast(fx.Float32)
+        total = total + fx.Int32(fx.rocdl.readlane(T.i32, bits, fx.Int32(r))).bitcast(
+            fx.Float32
+        )
     factor = i32_scale.bitcast(fx.Float32) / total
     w = (total > 0.0).select(out_sig * factor, fx.Float32(0.0))
     keep = lane < TOPK
@@ -328,24 +422,38 @@ def compile_router_sigmoid_bias_top16_e896(ks: int):
 
     @fx.struct
     class Shared:
-        ent: fx.Array[fx.Int32, LDS_WORDS["ent"], 16]
-        osig: fx.Array[fx.Float32, LDS_WORDS["osig"], 16]
-        oid: fx.Array[fx.Int32, LDS_WORDS["oid"], 16]
-        tie: fx.Array[fx.Int32, LDS_WORDS["tie"], 16]
-        tex: fx.Array[fx.Int32, LDS_WORDS["tex"], 16]
-        tmask: fx.Array[fx.Int32, LDS_WORDS["tmask"], 16]
+        ent: fx.Array[fx.Int32, LDS_WORDS["ent"], 16]  # noqa: F821
+        osig: fx.Array[fx.Float32, LDS_WORDS["osig"], 16]  # noqa: F821
+        oid: fx.Array[fx.Int32, LDS_WORDS["oid"], 16]  # noqa: F821
+        tie: fx.Array[fx.Int32, LDS_WORDS["tie"], 16]  # noqa: F821
+        tex: fx.Array[fx.Int32, LDS_WORDS["tex"], 16]  # noqa: F821
+        tmask: fx.Array[fx.Int32, LDS_WORDS["tmask"], 16]  # noqa: F821
 
     @flyc.kernel(name=name, known_block_size=[64, 1, 1])
-    def kernel(arg_p: fx.Int64, arg_bias: fx.Int64, arg_w: fx.Int64, arg_ids: fx.Int64, i32_m: fx.Int32,
-               i32_os: fx.Int32, i32_scale: fx.Int32):
+    def kernel(
+        arg_p: fx.Int64,
+        arg_bias: fx.Int64,
+        arg_w: fx.Int64,
+        arg_ids: fx.Int64,
+        i32_m: fx.Int32,
+        i32_os: fx.Int32,
+        i32_scale: fx.Int32,
+    ):
         lane, tok = fx.thread_idx.x, fx.block_idx.x
         smem = fx.SharedAllocator().allocate(Shared).peek()
         pr = buffer_ops.create_buffer_resource_from_addr(
-            arg_p, num_records_bytes=fx.Int64(ks) * fx.Int64(i32_m) * (E * 4))
-        br = buffer_ops.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
+            arg_p, num_records_bytes=fx.Int64(ks) * fx.Int64(i32_m) * (E * 4)
+        )
+        br = buffer_ops.create_buffer_resource_from_addr(
+            arg_bias, num_records_bytes=E * 4
+        )
         out_bytes = fx.Int64(i32_m) * fx.Int64(i32_os) * 4
-        wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=out_bytes)
-        ir = buffer_ops.create_buffer_resource_from_addr(arg_ids, num_records_bytes=out_bytes)
+        wr = buffer_ops.create_buffer_resource_from_addr(
+            arg_w, num_records_bytes=out_bytes
+        )
+        ir = buffer_ops.create_buffer_resource_from_addr(
+            arg_ids, num_records_bytes=out_bytes
+        )
         st = topk_new(lane)
         for q in range_constexpr(NQ):
             for sg, k in topk_q_scores(pr, br, lane, tok, i32_m, ks, 0, q):
@@ -360,19 +468,54 @@ def compile_router_sigmoid_bias_top16_e896(ks: int):
             while e < st.nc:
                 rank = topk_rank_step(rank, e, st, smem, 0)
                 e = e + RANK_UNROLL
-            topk_finish(rank, lane < st.nc, st.mysig, st.myid, lane, smem, 0, wr, ir, tok, i32_os, i32_scale)
+            topk_finish(
+                rank,
+                lane < st.nc,
+                st.mysig,
+                st.myid,
+                lane,
+                smem,
+                0,
+                wr,
+                ir,
+                tok,
+                i32_os,
+                i32_scale,
+            )
         else:
             ss = topk_slow_select(st)
             if ss.total_ties != ss.need:
                 topk_tie_masks(ss, smem, 0, lane)
             rank, mysig, myid = topk_slow_out(ss, smem, 0, lane)
-            topk_finish(rank, lane < TOPK, mysig, myid, lane, smem, 0, wr, ir, tok, i32_os, i32_scale)
+            topk_finish(
+                rank,
+                lane < TOPK,
+                mysig,
+                myid,
+                lane,
+                smem,
+                0,
+                wr,
+                ir,
+                tok,
+                i32_os,
+                i32_scale,
+            )
 
     @flyc.jit
-    def launch(arg_p: fx.Int64, arg_bias: fx.Int64, arg_w: fx.Int64, arg_ids: fx.Int64, i32_m: fx.Int32,
-               i32_os: fx.Int32, i32_scale: fx.Int32, stream: fx.Stream):
+    def launch(
+        arg_p: fx.Int64,
+        arg_bias: fx.Int64,
+        arg_w: fx.Int64,
+        arg_ids: fx.Int64,
+        i32_m: fx.Int32,
+        i32_os: fx.Int32,
+        i32_scale: fx.Int32,
+        stream: fx.Stream,
+    ):
         kernel(arg_p, arg_bias, arg_w, arg_ids, i32_m, i32_os, i32_scale).launch(
-            grid=(i32_m, 1, 1), block=(64, 1, 1), stream=stream)
+            grid=(i32_m, 1, 1), block=(64, 1, 1), stream=stream
+        )
 
     launch.kernel_name = name
     launch.compile_hints = PRELOAD_HINTS

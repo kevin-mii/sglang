@@ -12,6 +12,7 @@ sum taken in slot order, and 0 where the sum is not positive.
 ``top16_reference`` is the same arithmetic in torch (exact reciprocal where AITER's v_rcp_f32 is within 1 ulp): equal
 ids and weights to 2 ulp. The kernel itself is tested bit for bit against ``aiter.biased_grouped_topk``. Finite inputs.
 """
+
 import torch
 
 E, H, TOPK = 896, 7168, 16
@@ -37,7 +38,9 @@ def sigmoid_reference(logits: torch.Tensor) -> torch.Tensor:
     return 1.0 / (1.0 + torch.exp2(y))
 
 
-def top16_reference(logits: torch.Tensor, bias: torch.Tensor, routed_scaling_factor: float = 1.0):
+def top16_reference(
+    logits: torch.Tensor, bias: torch.Tensor, routed_scaling_factor: float = 1.0
+):
     """(weights fp32 [M, 16], ids int32 [M, 16]) from fp32 logits [M, 896] and the fp32 correction bias [896]."""
     sig = sigmoid_reference(logits)
     bits = (sig + bias).view(torch.int32).long()
@@ -49,13 +52,23 @@ def top16_reference(logits: torch.Tensor, bias: torch.Tensor, routed_scaling_fac
     total = picked[:, 0].clone()
     for k in range(1, TOPK):
         total = total + picked[:, k]
-    scale = torch.tensor(routed_scaling_factor, dtype=torch.float32, device=logits.device)
-    weights = torch.where((total > 0)[:, None], picked * (scale / total)[:, None], torch.zeros_like(picked))
+    scale = torch.tensor(
+        routed_scaling_factor, dtype=torch.float32, device=logits.device
+    )
+    weights = torch.where(
+        (total > 0)[:, None],
+        picked * (scale / total)[:, None],
+        torch.zeros_like(picked),
+    )
     return weights, ids.to(torch.int32)
 
 
-def router_sigmoid_bias_top16_e896_h7168_reference(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor,
-                                                   routed_scaling_factor: float = 1.0):
+def router_sigmoid_bias_top16_e896_h7168_reference(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scaling_factor: float = 1.0,
+):
     """(weights, ids, logits) for bf16 x [M, 7168], bf16 w [896, 7168], fp32 bias [896]."""
     logits = logits_reference(x, w)
     weights, ids = top16_reference(logits, bias, routed_scaling_factor)
@@ -79,7 +92,9 @@ def moe_sort_reference(topk_ids: torch.Tensor, topk_weights: torch.Tensor):
     order = torch.argsort(flat, stable=True)  # pairs by expert, then (token, slot)
     expert_of = flat[order]
     row = torch.empty(routes, dtype=torch.long, device=dev)
-    row[order] = first_row[expert_of] + (torch.arange(routes, device=dev) - first_pair[expert_of])
+    row[order] = first_row[expert_of] + (
+        torch.arange(routes, device=dev) - first_pair[expert_of]
+    )
     tok = torch.arange(routes, device=dev) // TOPK
     slot = torch.arange(routes, device=dev) % TOPK
     sti = torch.full((cap,), m, dtype=torch.int32, device=dev)
@@ -90,6 +105,6 @@ def moe_sort_reference(topk_ids: torch.Tensor, topk_weights: torch.Tensor):
     mi[row] = tok.to(torch.int32)
     sei = torch.zeros(cap // 16, dtype=torch.int32, device=dev)
     blocks = torch.repeat_interleave(torch.arange(E, device=dev), padded // 16)
-    sei[:blocks.numel()] = blocks.to(torch.int32)
+    sei[: blocks.numel()] = blocks.to(torch.int32)
     nv = torch.tensor([int(padded.sum()), m], dtype=torch.int32, device=dev)
     return sti, sw, sei, nv, mi, row.to(torch.int32)

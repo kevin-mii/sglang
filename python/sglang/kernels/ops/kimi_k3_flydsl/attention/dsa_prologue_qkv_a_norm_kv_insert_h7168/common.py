@@ -5,8 +5,8 @@
 import functools
 
 import flydsl.expr as fx
-from flydsl._mlir import ir as _ir
 import torch
+from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
@@ -54,7 +54,10 @@ def tree_absmax(vals):
     """max |v| of a list of fp32, as a balanced tree (a short dependent chain)."""
     a = [fx.math.absf(v) for v in vals]
     while len(a) > 1:
-        a = [maxnum(a[i], a[i + 1]) if i + 1 < len(a) else a[i] for i in range(0, len(a), 2)]
+        a = [
+            maxnum(a[i], a[i + 1]) if i + 1 < len(a) else a[i]
+            for i in range(0, len(a), 2)
+        ]
     return a[0]
 
 
@@ -88,7 +91,9 @@ def row_max(x):
 def _swap(v, op):
     pair_ty = _ir.Type.parse("!llvm.struct<(i32, i32)>")
     res = op(pair_ty, fx.as_ir_value(v), fx.as_ir_value(v), False, False)
-    return fx.Int32(_llvm.extractvalue(T.i32, res, [0])), fx.Int32(_llvm.extractvalue(T.i32, res, [1]))
+    return fx.Int32(_llvm.extractvalue(T.i32, res, [0])), fx.Int32(
+        _llvm.extractvalue(T.i32, res, [1])
+    )
 
 
 def wave_allsum(x):
@@ -107,7 +112,9 @@ def wave_sum(x):
     for sh in (8, 4, 2, 1):
         x = x + _dpp(bits(x), 0x110 + sh).bitcast(fx.Float32)
     r = [
-        fx.Int32(fx.rocdl.readlane(T.i32, bits(x), fx.Int32(16 * i + 15))).bitcast(fx.Float32)
+        fx.Int32(fx.rocdl.readlane(T.i32, bits(x), fx.Int32(16 * i + 15))).bitcast(
+            fx.Float32
+        )
         for i in range(4)
     ]
     return (r[0] + r[1]) + (r[2] + r[3])

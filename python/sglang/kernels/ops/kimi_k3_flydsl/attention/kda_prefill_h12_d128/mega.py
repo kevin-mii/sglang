@@ -34,7 +34,12 @@ LDS = max(LDS_BYTES, WALK_LDS, OUT_LDS)
 
 @launcher
 def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
-    name = "kda_prefill_mega_h12_d128" + ("_wf32" if w_f32 else "") + ("_ck" if ckpt else "") + ("_ts" if ts else "")
+    name = (
+        "kda_prefill_mega_h12_d128"
+        + ("_wf32" if w_f32 else "")
+        + ("_ck" if ckpt else "")
+        + ("_ts" if ts else "")
+    )
 
     @fx.struct
     class Shared:
@@ -83,25 +88,78 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
         i32_nwg: fx.Int32,
         arg_ts: fx.Int64,
     ):
-        touch_args(arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_sb, i32_npairs, arg_ck,
-                   i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_tab, arg_out, i32_ostride, arg_gate, i32_gstride, arg_nw, f32_eps, arg_flags, i32_nwg, arg_ts)
+        touch_args(
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_sb,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            arg_tab,
+            arg_out,
+            i32_ostride,
+            arg_gate,
+            i32_gstride,
+            arg_nw,
+            f32_eps,
+            arg_flags,
+            i32_nwg,
+            arg_ts,
+        )
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
         bid = fx.Int32(fx.block_idx.x)
         tx = fx.thread_idx.x
         if const_expr(ts):
-            t_start = fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])).to(fx.Int32)
-            ts_r = buffer_ops.create_buffer_resource_from_addr(arg_ts, num_records_bytes=fx.Int32(0x7FFFFFF0))
+            t_start = fx.Int64(
+                _llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])
+            ).to(fx.Int32)
+            ts_r = buffer_ops.create_buffer_resource_from_addr(
+                arg_ts, num_records_bytes=fx.Int32(0x7FFFFFF0)
+            )
 
         def stamp(role, idx):
-            t_end = fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])).to(fx.Int32)
+            t_end = fx.Int64(
+                _llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])
+            ).to(fx.Int32)
             if tx == 0:
-                buffer_ops.buffer_store(Vec.from_elements([fx.Int32(role), idx, t_start, t_end], fx.Int32), ts_r, bid * 4)
+                buffer_ops.buffer_store(
+                    Vec.from_elements([fx.Int32(role), idx, t_start, t_end], fx.Int32),
+                    ts_r,
+                    bid * 4,
+                )
 
         if bid < i32_nwg:
             for u in range(bid, ((i32_npairs + 7) // 8) * UNIT, i32_nwg):
-                walk_body(base, u, ckpt, arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_sb,
-                          i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_flags, arg_ts if ts else None)
+                walk_body(
+                    base,
+                    u,
+                    ckpt,
+                    arg_ws,
+                    i32_nc,
+                    arg_state,
+                    i64_slot_bytes,
+                    arg_sidx,
+                    arg_has,
+                    arg_cu,
+                    arg_choff,
+                    arg_sb,
+                    i32_npairs,
+                    arg_ck,
+                    i64_ck_row_bytes,
+                    arg_ckoff,
+                    arg_ckrow,
+                    arg_flags,
+                    arg_ts if ts else None,
+                )
             if const_expr(ts):
                 stamp(0, bid)
         else:
@@ -109,15 +167,54 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
             nrec = i32_nc * NH
             if idp < nrec:
                 fx.rocdl.s_setprio(0)
-                prologue_body(base, idp // NH, idp % NH, bid, arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb,
-                              arg_alog, arg_dtb, arg_cw, arg_cs, i32_cs_slot, i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb,
-                              f32_scale, SC1, arg_flags)
+                prologue_body(
+                    base,
+                    idp // NH,
+                    idp % NH,
+                    bid,
+                    arg_mixed,
+                    i32_ldx,
+                    i32_mixed_bytes,
+                    arg_rawg,
+                    i32_ldg,
+                    arg_beta,
+                    i32_ldb,
+                    arg_alog,
+                    arg_dtb,
+                    arg_cw,
+                    arg_cs,
+                    i32_cs_slot,
+                    i32_cs_dim,
+                    i32_cs_pos,
+                    arg_tab,
+                    arg_ws,
+                    i32_nc,
+                    f32_lb,
+                    f32_scale,
+                    SC1,
+                    arg_flags,
+                )
                 if const_expr(ts):
                     stamp(1, idp)
             else:
                 o = idp - nrec
-                out_body(base, o // NH, o % NH, w_f32, arg_ws, i32_nc, arg_sb, arg_tab, arg_out, i32_ostride, arg_gate,
-                         i32_gstride, arg_nw, f32_eps, arg_flags)
+                out_body(
+                    base,
+                    o // NH,
+                    o % NH,
+                    w_f32,
+                    arg_ws,
+                    i32_nc,
+                    arg_sb,
+                    arg_tab,
+                    arg_out,
+                    i32_ostride,
+                    arg_gate,
+                    i32_gstride,
+                    arg_nw,
+                    f32_eps,
+                    arg_flags,
+                )
                 if const_expr(ts):
                     stamp(2, o)
 
@@ -165,10 +262,49 @@ def compile_mega(w_f32: bool, ckpt: bool, ts: bool = False):
         arg_ts: fx.Int64,
         stream: fx.Stream,
     ):
-        kernel(arg_mixed, i32_ldx, i32_mixed_bytes, arg_rawg, i32_ldg, arg_beta, i32_ldb, arg_alog, arg_dtb, arg_cw, arg_cs, i32_cs_slot,
-               i32_cs_dim, i32_cs_pos, arg_tab, arg_ws, i32_nc, f32_lb, f32_scale, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu,
-               arg_choff, arg_sb, i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, arg_out, i32_ostride, arg_gate, i32_gstride,
-               arg_nw, f32_eps, arg_flags, i32_nwg, arg_ts).launch(
-            grid=(i32_nwg + i32_nc * NH * 2, 1, 1), block=(256, 1, 1), stream=stream)
+        kernel(
+            arg_mixed,
+            i32_ldx,
+            i32_mixed_bytes,
+            arg_rawg,
+            i32_ldg,
+            arg_beta,
+            i32_ldb,
+            arg_alog,
+            arg_dtb,
+            arg_cw,
+            arg_cs,
+            i32_cs_slot,
+            i32_cs_dim,
+            i32_cs_pos,
+            arg_tab,
+            arg_ws,
+            i32_nc,
+            f32_lb,
+            f32_scale,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_sb,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            arg_out,
+            i32_ostride,
+            arg_gate,
+            i32_gstride,
+            arg_nw,
+            f32_eps,
+            arg_flags,
+            i32_nwg,
+            arg_ts,
+        ).launch(
+            grid=(i32_nwg + i32_nc * NH * 2, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     return launch

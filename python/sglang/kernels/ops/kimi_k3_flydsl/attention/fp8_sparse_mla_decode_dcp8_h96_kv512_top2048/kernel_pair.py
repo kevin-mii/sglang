@@ -24,7 +24,9 @@ new workgroup:
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.tensor_shim import GTensor, buf_base_i64
+from aiter.ops.flydsl.kernels.tensor_shim import GTensor
+from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
+from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -55,7 +57,6 @@ from ._primitives import (
     _mfma_fp8,
     _q_load,
     _q_prologue,
-    _raw,
     _readfirstlane,
     _tr8,
     _xmax,
@@ -98,19 +99,35 @@ def tile_dma(ixs, bbase, kv_base, lane):
         x = 2 * i + (lane >> 5)
         ix = fx.Int32(rocdl.ds_bpermute(T.i32, _raw(x * 4), _raw(ixs)))
         fs = (x & 15) ^ ((x >> 1) & 8)
-        ops.append((kv_base + fx.Int64(ix) * RECORD_BYTES + fx.Int64(((lane & 31) ^ fs) * 16), bbase + i * 1024, 16))
+        ops.append(
+            (
+                kv_base
+                + fx.Int64(ix) * RECORD_BYTES
+                + fx.Int64(((lane & 31) ^ fs) * 16),
+                bbase + i * 1024,
+                16,
+            )
+        )
     for kk in range_constexpr(8):
         x = 8 * kk + (lane >> 3)
         ix = fx.Int32(rocdl.ds_bpermute(T.i32, _raw(x * 4), _raw(ixs)))
         ops.append(
             (
-                kv_base + fx.Int64(ix) * RECORD_BYTES + fx.Int64(_L + 16 + ((lane & 7) ^ (lane >> 3)) * 16),
+                kv_base
+                + fx.Int64(ix) * RECORD_BYTES
+                + fx.Int64(_L + 16 + ((lane & 7) ^ (lane >> 3)) * 16),
                 bbase + ROPE_OFF + kk * 1024,
                 16,
             )
         )
     for b in range_constexpr(4):
-        ops.append((kv_base + fx.Int64(ixs) * RECORD_BYTES + fx.Int64(_L) + fx.Int64(4 * b), bbase + SCL_OFF + b * 256, 4))
+        ops.append(
+            (
+                kv_base + fx.Int64(ixs) * RECORD_BYTES + fx.Int64(_L) + fx.Int64(4 * b),
+                bbase + SCL_OFF + b * 256,
+                4,
+            )
+        )
     for src, dst, size in ops:
         rocdl.global_load_lds(_global_llvm_ptr(src), _lds_llvm_ptr(dst), size, 0)
 
@@ -126,7 +143,16 @@ def tile_qk_softmax(bb, m_old, l_old, pos0, r_len, q8, qs, q8l, qsl, qr, t, g, c
         return _cat(_lds_load(T.i32, 4, a1, 16), _lds_load(T.i32, 4, a1 + 256, 16), 4)
 
     ses = [
-        (fx.Int32(fx.ptr_load(_i32_ptr(bb + SCL_OFF + (g * 64 + 16 * s + t) * 4), result_type=T.i32)) >> 23) & 0xFF
+        (
+            fx.Int32(
+                fx.ptr_load(
+                    _i32_ptr(bb + SCL_OFF + (g * 64 + 16 * s + t) * 4),
+                    result_type=T.i32,
+                )
+            )
+            >> 23
+        )
+        & 0xFF
         for s in range_constexpr(4)
     ]
     sa = [Vec.filled(4, 0.0, fx.Float32) for _ in range(4)]
@@ -139,7 +165,11 @@ def tile_qk_softmax(bb, m_old, l_old, pos0, r_len, q8, qs, q8l, qsl, qr, t, g, c
         tk = 16 * s + t
         ra = bb + ROPE_OFF + (tk // 8) * 1024 + (t % 8) * 128
         for i in range_constexpr(2):
-            sa[s] = _mfma_bf16(_lds_load(T.i32, 4, ra + (((g + 4 * i) ^ (t % 8)) << 4), 16), qr[i], sa[s])
+            sa[s] = _mfma_bf16(
+                _lds_load(T.i32, 4, ra + (((g + 4 * i) ^ (t % 8)) << 4), 16),
+                qr[i],
+                sa[s],
+            )
     sl = []
     tmax = neg_inf
     for s in range_constexpr(4):
@@ -245,9 +275,14 @@ def compile_decode_pair(pre_quantized: bool = False):
                 qi, hg0 = units_of[k]
                 hq = (hg0 + w) * H + t
                 if const_expr(PQ):
-                    return q_prequant_load(q_t, (qi * stride_q + hq * stride_qh) // 4, g)
+                    return q_prequant_load(
+                        q_t, (qi * stride_q + hq * stride_qh) // 4, g
+                    )
                 q_row = (qi * stride_q + hq * stride_qh) // 2
-                qr = [Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4)) for i in range_constexpr(2)]
+                qr = [
+                    Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
+                    for i in range_constexpr(2)
+                ]
                 return _q_load(q_t, q_row, g), qr
 
             def finish_q(raw):
@@ -257,7 +292,10 @@ def compile_decode_pair(pre_quantized: bool = False):
                 else:
                     q8, qs, q8l, qsl = _q_prologue(raw[0], g)
                     qr = raw[1]
-                return [_raw(Vec(v).ir_value()) for v in q8 + q8l + qr] + [_raw(fx.Int32(qs)), _raw(fx.Int32(qsl))]
+                return [_raw(Vec(v).ir_value()) for v in q8 + q8l + qr] + [
+                    _raw(fx.Int32(qs)),
+                    _raw(fx.Int32(qsl)),
+                ]
 
             def unpack_q(st):
                 q8 = [Vec(st[k]) for k in range(4)]
@@ -275,13 +313,41 @@ def compile_decode_pair(pre_quantized: bool = False):
                     i = fx.Int32(tl)
                     lds_barrier()
                     m_a, l_a, alpha_a, pl_a = tile_qk_softmax(
-                        slot_buf(s0, i), fx.Float32(st[0]), fx.Float32(st[1]), i * TT, r_len, q8, qs, q8l, qsl, qr, t, g,
+                        slot_buf(s0, i),
+                        fx.Float32(st[0]),
+                        fx.Float32(st[1]),
+                        i * TT,
+                        r_len,
+                        q8,
+                        qs,
+                        q8l,
+                        qsl,
+                        qr,
+                        t,
+                        g,
                         c_log2,
                     )
                     for kh in range_constexpr(2):
-                        vals = [pl_a[(2 * kh + sp) * 4 + r] for sp in range(2) for r in range(4)]
-                        hv = Vec.from_elements(vals, fx.Float32).to(fx.Float16).bitcast(fx.Int32)
-                        _lds_store(hv, T.i32, base + P_OFF + (i & 1) * P_BUF + (w * 2 + kh) * 1024 + lane * 16, 16)
+                        vals = [
+                            pl_a[(2 * kh + sp) * 4 + r]
+                            for sp in range(2)
+                            for r in range(4)
+                        ]
+                        hv = (
+                            Vec.from_elements(vals, fx.Float32)
+                            .to(fx.Float16)
+                            .bitcast(fx.Int32)
+                        )
+                        _lds_store(
+                            hv,
+                            T.i32,
+                            base
+                            + P_OFF
+                            + (i & 1) * P_BUF
+                            + (w * 2 + kh) * 1024
+                            + lane * 16,
+                            16,
+                        )
                     _lds_store(
                         Vec.from_elements([alpha_a], fx.Float32),
                         T.f32,
@@ -291,9 +357,18 @@ def compile_decode_pair(pre_quantized: bool = False):
                     fin = yield [m_a, l_a]
                 lds_barrier()
                 l_tot = _xsum(fx.Float32(fin[1]))
-                _lds_store(Vec.from_elements([l_tot], fx.Float32), T.f32, base + L_OFF + (w * 16 + t) * 4, 4)
+                _lds_store(
+                    Vec.from_elements([l_tot], fx.Float32),
+                    T.f32,
+                    base + L_OFF + (w * 16 + t) * 4,
+                    4,
+                )
                 has_l = l_tot > fx.Float32(0.0)
-                lse2 = fx.Float32(fin[0]) + fx.Float32(fx.log2(has_l.select(l_tot, fx.Float32(1.0)))) - SHIFT
+                lse2 = (
+                    fx.Float32(fin[0])
+                    + fx.Float32(fx.log2(has_l.select(l_tot, fx.Float32(1.0))))
+                    - SHIFT
+                )
                 lse = has_l.select(lse2 * LN2, fx.Float32(float("-inf")))
                 lse_t.store(qi * HEADS + (hg0 + w) * H + t, lse.bitcast(fx.Int32))
                 nxt = None
@@ -302,8 +377,12 @@ def compile_decode_pair(pre_quantized: bool = False):
                     raw = issue_q(1)
                 lds_barrier()
                 if const_expr(ku == 0):
-                    nxt = [_raw(Vec.filled(8, 0, fx.Int32).ir_value()) for _ in range(8)]
-                    nxt += [_raw(Vec.filled(4, 0, fx.Int32).ir_value()) for _ in range(2)]
+                    nxt = [
+                        _raw(Vec.filled(8, 0, fx.Int32).ir_value()) for _ in range(8)
+                    ]
+                    nxt += [
+                        _raw(Vec.filled(4, 0, fx.Int32).ir_value()) for _ in range(2)
+                    ]
                     nxt += [_raw(fx.Int32(0).ir_value()) for _ in range(2)]
                     if two:
                         nxt = finish_q(raw)
@@ -322,7 +401,10 @@ def compile_decode_pair(pre_quantized: bool = False):
 
             def run(ku, s0, nt):
                 qi, hg0 = units_of[ku]
-                init = [_raw(Vec.filled(4, 0.0, fx.Float32).ir_value()) for _ in range(NH * CPW)]
+                init = [
+                    _raw(Vec.filled(4, 0.0, fx.Float32).ir_value())
+                    for _ in range(NH * CPW)
+                ]
                 for tl, st in range(0, nt + 1, 1, init=init):
                     o = [Vec(st[k]) for k in range(NH * CPW)]
                     i = fx.Int32(tl)
@@ -333,7 +415,12 @@ def compile_decode_pair(pre_quantized: bool = False):
                         pb = tt_ & 1
                         alphas = [
                             fx.Float32(
-                                fx.ptr_load(_f32_ptr(base + AL_OFF + pb * AL_BUF + (hl * 16 + t) * 4), result_type=T.f32)
+                                fx.ptr_load(
+                                    _f32_ptr(
+                                        base + AL_OFF + pb * AL_BUF + (hl * 16 + t) * 4
+                                    ),
+                                    result_type=T.f32,
+                                )
                             )
                             for hl in range_constexpr(NH)
                         ]
@@ -341,10 +428,23 @@ def compile_decode_pair(pre_quantized: bool = False):
                         for kh in range_constexpr(2):
                             vals = []
                             for sp in range_constexpr(2):
-                                v4 = _lds_load(T.i32, 4, bT + SCL_OFF + (pw * 64 + 32 * kh + 16 * sp + 4 * g) * 4, 16)
+                                v4 = _lds_load(
+                                    T.i32,
+                                    4,
+                                    bT
+                                    + SCL_OFF
+                                    + (pw * 64 + 32 * kh + 16 * sp + 4 * g) * 4,
+                                    16,
+                                )
                                 for r in range_constexpr(4):
-                                    vals.append(_imin(fx.Int32(v4[r]), fx.Int32(SCALE_CAP_BITS)).bitcast(fx.Float32))
-                            scv.append(Vec.from_elements(vals, fx.Float32).to(fx.Float16))
+                                    vals.append(
+                                        _imin(
+                                            fx.Int32(v4[r]), fx.Int32(SCALE_CAP_BITS)
+                                        ).bitcast(fx.Float32)
+                                    )
+                            scv.append(
+                                Vec.from_elements(vals, fx.Float32).to(fx.Float16)
+                            )
                         chg = alphas[0] != fx.Float32(1.0)
                         for hl in range_constexpr(1, NH):
                             chg = chg | (alphas[hl] != fx.Float32(1.0))
@@ -352,7 +452,11 @@ def compile_decode_pair(pre_quantized: bool = False):
                         if (tt_ > 0) & (fx.Int64(any_chg) != 0):
                             o = [
                                 Vec.from_elements(
-                                    [fx.Float32(Vec(o[k])[j]) * alphas[k // CPW] for j in range(4)], fx.Float32
+                                    [
+                                        fx.Float32(Vec(o[k])[j]) * alphas[k // CPW]
+                                        for j in range(4)
+                                    ],
+                                    fx.Float32,
                                 )
                                 for k in range(NH * CPW)
                             ]
@@ -360,26 +464,53 @@ def compile_decode_pair(pre_quantized: bool = False):
                             pfk = []
                             for hl in range_constexpr(NH):
                                 pf = _lds_load(
-                                    T.i32, 4, base + P_OFF + pb * P_BUF + (hl * 2 + kh) * 1024 + lane * 16, 16
+                                    T.i32,
+                                    4,
+                                    base
+                                    + P_OFF
+                                    + pb * P_BUF
+                                    + (hl * 2 + kh) * 1024
+                                    + lane * 16,
+                                    16,
                                 )
-                                pfk.append((Vec(pf).bitcast(fx.Float16) * scv[kh]).bitcast(fx.Int32))
-                            rd = [_tr8(bT + (v_off ^ (d * 16)), kh * 16384) for d in range(CPW)]
+                                pfk.append(
+                                    (Vec(pf).bitcast(fx.Float16) * scv[kh]).bitcast(
+                                        fx.Int32
+                                    )
+                                )
+                            rd = [
+                                _tr8(bT + (v_off ^ (d * 16)), kh * 16384)
+                                for d in range(CPW)
+                            ]
                             for d in range_constexpr(CPW):
                                 a = _cvt_v8(rd[d])
                                 for hl in range_constexpr(NH):
-                                    o[hl * CPW + d] = _mfma_f16(a, pfk[hl], o[hl * CPW + d])
+                                    o[hl * CPW + d] = _mfma_f16(
+                                        a, pfk[hl], o[hl * CPW + d]
+                                    )
                     fin = yield o
                 lds_barrier()
                 for hl in range_constexpr(NH):
-                    lv = fx.Float32(fx.ptr_load(_f32_ptr(base + L_OFF + (hl * 16 + t) * 4), result_type=T.f32))
-                    inv_l = (lv > fx.Float32(0.0)).select(fx.Float32(1.0) / lv, fx.Float32(0.0))
+                    lv = fx.Float32(
+                        fx.ptr_load(
+                            _f32_ptr(base + L_OFF + (hl * 16 + t) * 4),
+                            result_type=T.f32,
+                        )
+                    )
+                    inv_l = (lv > fx.Float32(0.0)).select(
+                        fx.Float32(1.0) / lv, fx.Float32(0.0)
+                    )
                     o_row = (qi * stride_o + ((hg0 + hl) * H + t) * stride_oh) >> 1
                     for d in range_constexpr(CPW):
                         ov = Vec(fin[hl * CPW + d])
-                        bf = Vec.from_elements([fx.Float32(ov[j]) * inv_l for j in range(4)], fx.Float32).to(
-                            fx.BFloat16
+                        bf = Vec.from_elements(
+                            [fx.Float32(ov[j]) * inv_l for j in range(4)], fx.Float32
+                        ).to(fx.BFloat16)
+                        o_t.store(
+                            o_row + 8 * (CPW * pw + d) + 2 * g,
+                            bf.bitcast(fx.Int32),
+                            vec_size=2,
                         )
-                        o_t.store(o_row + 8 * (CPW * pw + d) + 2 * g, bf.bitcast(fx.Int32), vec_size=2)
 
             nt0 = row_bounds(units_of[0][0])[2]
             nt1 = row_bounds(units_of[1][0])[2]
@@ -408,13 +539,18 @@ def compile_decode_pair(pre_quantized: bool = False):
                     ix = fx.Int32(idx_t[r_beg + p])
                     return (p < r_len).select(ix, first_slot)
 
-                for tl, st in range(0, nt + 1, 1, init=[_raw(fx.Int32(ix1).ir_value())]):
+                for tl, st in range(
+                    0, nt + 1, 1, init=[_raw(fx.Int32(ix1).ir_value())]
+                ):
                     ixn = fx.Int32(st[0])
                     i = fx.Int32(tl)
                     sync_tile()
                     ixnn = ld_idx((i + 2) * TT + lane)
                     b_next = slot_buf(s0, i + 1)
-                    _guarded(i + 1 < nt, lambda _i=ixn, _b=b_next: tile_dma(_i, _b, kv_base, lane))
+                    _guarded(
+                        i + 1 < nt,
+                        lambda _i=ixn, _b=b_next: tile_dma(_i, _b, kv_base, lane),
+                    )
                     if const_expr(nxt is not None):
                         _guarded(
                             (i == nt) & two & (nxt[0] > 0),
@@ -450,7 +586,21 @@ def compile_decode_pair(pre_quantized: bool = False):
         idx_bytes,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        kern(Q, KV, IDX, IPTR, OUT, LSE, stride_q, stride_qh, stride_o, stride_oh, c_log2, n_q, idx_bytes).launch(
+        kern(
+            Q,
+            KV,
+            IDX,
+            IPTR,
+            OUT,
+            LSE,
+            stride_q,
+            stride_qh,
+            stride_o,
+            stride_oh,
+            c_log2,
+            n_q,
+            idx_bytes,
+        ).launch(
             grid=(WGS, 1, 1),
             block=(64 * NW, 1, 1),
             stream=stream,

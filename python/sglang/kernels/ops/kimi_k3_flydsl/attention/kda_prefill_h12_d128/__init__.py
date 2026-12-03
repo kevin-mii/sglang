@@ -7,4 +7,11 @@ contract is ``reference.py``."""
 from .host import chunk_scan, gated_norm, plan_groups, prefill, uses_mega
 from .prologue import chunk_table
 
-__all__ = ["chunk_scan", "chunk_table", "gated_norm", "plan_groups", "prefill", "uses_mega"]
+__all__ = [
+    "chunk_scan",
+    "chunk_table",
+    "gated_norm",
+    "plan_groups",
+    "prefill",
+    "uses_mega",
+]

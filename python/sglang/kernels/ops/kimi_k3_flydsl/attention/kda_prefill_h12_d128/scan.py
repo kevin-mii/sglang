@@ -31,20 +31,43 @@ state cache.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
-from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import rocdl as _rocdl_ods
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .common import barrier, bf16x2_hi, bf16x2_lo, lds_load2, lds_load4, lds_store_i16, mfma, sched_barrier, touch_args
-from .reference import (BT, D, NH, RECORD_AQK, RECORD_BYTES, RECORD_DEC, RECORD_KGT, RECORD_QG, RECORD_U,
-                        RECORD_W)
+from sglang.kernels.ops.kimi_k3_flydsl.common import buffer_ops
+from sglang.kernels.ops.kimi_k3_flydsl.warm_up import launcher
+
+from .common import (
+    barrier,
+    bf16x2_hi,
+    bf16x2_lo,
+    lds_load2,
+    lds_load4,
+    lds_store_i16,
+    mfma,
+    sched_barrier,
+    touch_args,
+)
+from .reference import (
+    BT,
+    NH,
+    RECORD_AQK,
+    RECORD_BYTES,
+    RECORD_DEC,
+    RECORD_KGT,
+    RECORD_QG,
+    RECORD_U,
+    RECORD_W,
+    D,
+)
 
 STATE_BYTES = D * D * 4
-SENTINEL = 0x7FC0DEAD  # a NaN payload no state holds: marks a published row not yet written
+SENTINEL = (
+    0x7FC0DEAD  # a NaN payload no state holds: marks a published row not yet written
+)
 SC1 = 0x10  # agent-scope (cross-XCD) stores and loads
 POLL_LIMIT = 1 << 22  # polls of a published row before the walk gives up
 WALK_PIECES = RECORD_U // 1024  # 57 1 KB pieces of w | qg | kgt | aqk | decay
@@ -78,21 +101,39 @@ def _count(nt, gn, g):
 
 def _dma_piece(rs, lds_addr, voff):
     d = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_addr))
-    lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d)))
+    lp = fx.to_llvm_ptr(
+        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d))
+    )
     _rocdl_ods.raw_ptr_buffer_load_async_lds(
-        rs, lp, fx.Int32(16).ir_value(), fx.Int32(voff).ir_value(), fx.Int32(0).ir_value(), fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0))
+        rs,
+        lp,
+        fx.Int32(16).ir_value(),
+        fx.Int32(voff).ir_value(),
+        fx.Int32(0).ir_value(),
+        fx.Int32(0).ir_value(),
+        aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0),
+    )
 
 
 def _pack(lo, hi):
-    return Vec.from_elements([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+    return (
+        Vec.from_elements(
+            [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Float32
+        )
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)
+    )
 
 
 def _u_f32(raw):
     out = []
     for x in raw:
         a, b = fx.Int32(Vec(x)[0]), fx.Int32(Vec(x)[1])
-        out.append(Vec.from_elements([bf16x2_lo(a), bf16x2_hi(a), bf16x2_lo(b), bf16x2_hi(b)], fx.Float32))
+        out.append(
+            Vec.from_elements(
+                [bf16x2_lo(a), bf16x2_hi(a), bf16x2_lo(b), bf16x2_hi(b)], fx.Float32
+            )
+        )
     return out
 
 
@@ -106,8 +147,15 @@ def _block_decode(bid, groups, ngrp):
 
 
 @launcher
-def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool = False, skeleton: bool = False,
-                 foldwalk: bool = False):
+def compile_scan(
+    waves: int,
+    nvt: int,
+    chain: bool,
+    stages: int = 2,
+    ckpt: bool = False,
+    skeleton: bool = False,
+    foldwalk: bool = False,
+):
     """``chain=False``: the walk kernel; ``chain=True``: the transfer kernel; ``stages``: depth of the LDS ring (the DMAs and the
     ``u`` loads of chunk c + stages - 1 are issued during chunk c); ``ckpt``: the walk also stores the state after
     ``checkpoint_offsets[n]`` tokens of a sequence into ``checkpoint_state``; ``skeleton``: the same loads, DMAs and stores with
@@ -122,11 +170,18 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
     stage = CHAIN_STAGE if chain else WALK_STAGE
     ndma = -(-pieces // waves)
     ct_pitch = 16 * nsl + 4  # elements of a staged C^T row
-    name = f"kda_prefill_{'chain' if chain else 'walk'}_h12_d128_w{waves}_v{nvt}_s{stages}" + ("_ck" if ckpt else "") + ("_skel" if skeleton else "") + ("_fw" if foldwalk else "")
+    name = (
+        f"kda_prefill_{'chain' if chain else 'walk'}_h12_d128_w{waves}_v{nvt}_s{stages}"
+        + ("_ck" if ckpt else "")
+        + ("_skel" if skeleton else "")
+        + ("_fw" if foldwalk else "")
+    )
     fold_stages = 3
     fold_stage = FRAGS_C + 1024 + 8192
     pieces_f = 32 + 1 + 8
-    lds_bytes = max(stages * stage, fold_stages * fold_stage) if foldwalk else stages * stage
+    lds_bytes = (
+        max(stages * stage, fold_stages * fold_stage) if foldwalk else stages * stage
+    )
 
     @fx.struct
     class Shared:
@@ -157,8 +212,30 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
         arg_ckrow: fx.Int64,
         i32_nbfold: fx.Int32,
     ):
-        touch_args(arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_out, i32_ostride, arg_gb, arg_gc,
-                   arg_ga, arg_sin, i32_groups, i32_minc, i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, i32_nbfold)
+        touch_args(
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_out,
+            i32_ostride,
+            arg_gb,
+            arg_gc,
+            arg_ga,
+            arg_sin,
+            i32_groups,
+            i32_minc,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            i32_nbfold,
+        )
         tx = fx.thread_idx.x
         bid = fx.block_idx.x
         smem = fx.SharedAllocator().allocate(Shared).peek()
@@ -167,6 +244,7 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
         l16 = lane % 16
         qg = lane // 16
         if const_expr(foldwalk):
+
             def fold_role(fb):
                 """One workgroup per (pair, V slice): wave 0 computes the rows of S_in(g + 1) = S_in(g) A_g + S_in(g) C_g + B_g for
                 every group and publishes them with write-through stores (the walk workgroups poll for them); the other waves only
@@ -176,10 +254,28 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                     n = fpair // NH
                     h = fpair % NH
                     cu_r = buffer_ops.create_buffer_resource_from_addr(arg_cu)
-                    tok0 = fx.Int32(buffer_ops.buffer_load(cu_r, n, vec_width=1, is_scalar=True))
-                    tok1 = fx.Int32(buffer_ops.buffer_load(cu_r, n + 1, vec_width=1, is_scalar=True))
-                    slot = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_sidx), n, vec_width=1, is_scalar=True))
-                    has_w = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_has), n // 4, vec_width=1, is_scalar=True))
+                    tok0 = fx.Int32(
+                        buffer_ops.buffer_load(cu_r, n, vec_width=1, is_scalar=True)
+                    )
+                    tok1 = fx.Int32(
+                        buffer_ops.buffer_load(cu_r, n + 1, vec_width=1, is_scalar=True)
+                    )
+                    slot = fx.Int32(
+                        buffer_ops.buffer_load(
+                            buffer_ops.create_buffer_resource_from_addr(arg_sidx),
+                            n,
+                            vec_width=1,
+                            is_scalar=True,
+                        )
+                    )
+                    has_w = fx.Int32(
+                        buffer_ops.buffer_load(
+                            buffer_ops.create_buffer_resource_from_addr(arg_has),
+                            n // 4,
+                            vec_width=1,
+                            is_scalar=True,
+                        )
+                    )
                     nt = (tok1 - tok0 + (BT - 1)) // BT
                     gn = _group(nt, i32_groups, i32_minc)
                     if gn > 1:
@@ -195,7 +291,12 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                             gpc = fx.min(gp, steps - 1)
                             rc = _fp(arg_gc + fx.Int64(nh + gpc) * FRAGS_C, FRAGS_C)
                             ra = _fp(arg_ga + fx.Int64(nh + gpc) * (D * 4), 1024)
-                            rb = _fp(arg_gb + fx.Int64(nh + gpc) * STATE_BYTES + fx.Int64(fsg * 8192), 8192)
+                            rb = _fp(
+                                arg_gb
+                                + fx.Int64(nh + gpc) * STATE_BYTES
+                                + fx.Int64(fsg * 8192),
+                                8192,
+                            )
                             for i in range_constexpr(per_help):
                                 j = fx.min(wave - 1 + i * nhelp, fx.Int32(pieces_f - 1))
                                 dst = lds_base + st * fold_stage + j * 1024
@@ -207,27 +308,82 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                                     _dma_piece(rb, dst, (j - 33) * 1024 + lane16)
 
                         if wave == 0:
-                            src_r = _fp(arg_state + fx.Int64(slot) * i64_slot_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
-                            s0f = [buffer_ops.buffer_load(src_r, (16 * fsg + l16) * D + 16 * kt + 4 * qg, vec_width=4, dtype=fx.Float32, mask=has_b)
-                                   for kt in range_constexpr(8)]
-                            sin0 = _fp(arg_sin + fx.Int64(nh) * STATE_BYTES, STATE_BYTES)
+                            src_r = _fp(
+                                arg_state
+                                + fx.Int64(slot) * i64_slot_bytes
+                                + fx.Int64(h) * STATE_BYTES,
+                                STATE_BYTES,
+                            )
+                            s0f = [
+                                buffer_ops.buffer_load(
+                                    src_r,
+                                    (16 * fsg + l16) * D + 16 * kt + 4 * qg,
+                                    vec_width=4,
+                                    dtype=fx.Float32,
+                                    mask=has_b,
+                                )
+                                for kt in range_constexpr(8)
+                            ]
+                            sin0 = _fp(
+                                arg_sin + fx.Int64(nh) * STATE_BYTES, STATE_BYTES
+                            )
                             for kt in range_constexpr(8):
-                                buffer_ops.buffer_store(s0f[kt], sin0, (16 * fsg + l16) * D + 16 * kt + 4 * qg, cache_modifier=SC1)
-                            for gp, st in range(0, fx.Int64(steps), 1, init=[fx.as_ir_value(x) for x in s0f]):
+                                buffer_ops.buffer_store(
+                                    s0f[kt],
+                                    sin0,
+                                    (16 * fsg + l16) * D + 16 * kt + 4 * qg,
+                                    cache_modifier=SC1,
+                                )
+                            for gp, st in range(
+                                0,
+                                fx.Int64(steps),
+                                1,
+                                init=[fx.as_ir_value(x) for x in s0f],
+                            ):
                                 gi = fx.Int32(gp)
                                 S = [Vec(st[kt]) for kt in range_constexpr(8)]
                                 barrier()
                                 base = lds_base + (gi % fold_stages) * fold_stage
-                                a4 = [lds_load4(base + FRAGS_C + (16 * kt + 4 * qg) * 4).bitcast(fx.Float32) for kt in range_constexpr(8)]
-                                acc = [S[kt] * a4[kt] + lds_load4(base + FRAGS_C + 1024 + (l16 * D + 16 * kt + 4 * qg) * 4).bitcast(fx.Float32)
-                                       for kt in range_constexpr(8)]
-                                sf = [_pack(S[2 * ks], S[2 * ks + 1]) for ks in range_constexpr(4)]
+                                a4 = [
+                                    lds_load4(
+                                        base + FRAGS_C + (16 * kt + 4 * qg) * 4
+                                    ).bitcast(fx.Float32)
+                                    for kt in range_constexpr(8)
+                                ]
+                                acc = [
+                                    S[kt] * a4[kt]
+                                    + lds_load4(
+                                        base
+                                        + FRAGS_C
+                                        + 1024
+                                        + (l16 * D + 16 * kt + 4 * qg) * 4
+                                    ).bitcast(fx.Float32)
+                                    for kt in range_constexpr(8)
+                                ]
+                                sf = [
+                                    _pack(S[2 * ks], S[2 * ks + 1])
+                                    for ks in range_constexpr(4)
+                                ]
                                 for ks in range_constexpr(0 if skeleton else 4):
                                     for kt in range_constexpr(8):
-                                        acc[kt] = mfma(lds_load4(base + (kt * 4 + ks) * 1024 + lane16), sf[ks], acc[kt])
-                                dst = _fp(arg_sin + fx.Int64(nh + gi + 1) * STATE_BYTES, STATE_BYTES)
+                                        acc[kt] = mfma(
+                                            lds_load4(
+                                                base + (kt * 4 + ks) * 1024 + lane16
+                                            ),
+                                            sf[ks],
+                                            acc[kt],
+                                        )
+                                dst = _fp(
+                                    arg_sin + fx.Int64(nh + gi + 1) * STATE_BYTES,
+                                    STATE_BYTES,
+                                )
                                 for kt in range_constexpr(8):
-                                    buffer_ops.buffer_store(acc[kt], dst, (16 * fsg + l16) * D + 16 * kt + 4 * qg, cache_modifier=SC1)
+                                    buffer_ops.buffer_store(
+                                        acc[kt],
+                                        dst,
+                                        (16 * fsg + l16) * D + 16 * kt + 4 * qg,
+                                        cache_modifier=SC1,
+                                    )
                                 results = yield [fx.as_ir_value(x) for x in acc]
                         else:
                             for p_ in range_constexpr(fold_stages - 1):
@@ -236,7 +392,10 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                                 gi = fx.Int32(gp)
                                 fx.rocdl.s_waitcnt(vmcnt=(fold_stages - 2) * per_help)
                                 barrier()
-                                fdma(gi + fold_stages - 1, (gi + fold_stages - 1) % fold_stages)
+                                fdma(
+                                    gi + fold_stages - 1,
+                                    (gi + fold_stages - 1) % fold_stages,
+                                )
 
         if const_expr(chain):
             # the fold's inputs are published by sentinel: every state row of the launch starts as an unwritten marker
@@ -255,19 +414,60 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
         if const_expr(foldwalk):
             if fold_blk:
                 fold_role(bid)
-        active = (pair < i32_npairs) & (bid >= i32_nbfold) if foldwalk else pair < i32_npairs
+        active = (
+            (pair < i32_npairs) & (bid >= i32_nbfold) if foldwalk else pair < i32_npairs
+        )
         if active:
             n = pair // NH
             h = pair % NH
             cu_r = buffer_ops.create_buffer_resource_from_addr(arg_cu)
-            tok0 = fx.Int32(buffer_ops.buffer_load(cu_r, n, vec_width=1, is_scalar=True))
-            tok1 = fx.Int32(buffer_ops.buffer_load(cu_r, n + 1, vec_width=1, is_scalar=True))
-            c0 = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_choff), n * 2, vec_width=1, is_scalar=True))
-            slot = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_sidx), n, vec_width=1, is_scalar=True))
-            has_w = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_has), n // 4, vec_width=1, is_scalar=True))
+            tok0 = fx.Int32(
+                buffer_ops.buffer_load(cu_r, n, vec_width=1, is_scalar=True)
+            )
+            tok1 = fx.Int32(
+                buffer_ops.buffer_load(cu_r, n + 1, vec_width=1, is_scalar=True)
+            )
+            c0 = fx.Int32(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_choff),
+                    n * 2,
+                    vec_width=1,
+                    is_scalar=True,
+                )
+            )
+            slot = fx.Int32(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_sidx),
+                    n,
+                    vec_width=1,
+                    is_scalar=True,
+                )
+            )
+            has_w = fx.Int32(
+                buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(arg_has),
+                    n // 4,
+                    vec_width=1,
+                    is_scalar=True,
+                )
+            )
             if const_expr(ckpt):
-                ck_off = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_ckoff), n, vec_width=1, is_scalar=True))
-                ck_row = fx.Int32(buffer_ops.buffer_load(buffer_ops.create_buffer_resource_from_addr(arg_ckrow), n, vec_width=1, is_scalar=True))
+                ck_off = fx.Int32(
+                    buffer_ops.buffer_load(
+                        buffer_ops.create_buffer_resource_from_addr(arg_ckoff),
+                        n,
+                        vec_width=1,
+                        is_scalar=True,
+                    )
+                )
+                ck_row = fx.Int32(
+                    buffer_ops.buffer_load(
+                        buffer_ops.create_buffer_resource_from_addr(arg_ckrow),
+                        n,
+                        vec_width=1,
+                        is_scalar=True,
+                    )
+                )
             ntok = tok1 - tok0
             nt = (ntok + (BT - 1)) // BT
             gn = _group(nt, i32_groups, i32_minc)
@@ -294,19 +494,35 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                             vals = []
                             for e in range_constexpr(4):
                                 hit = (xs + vt == kt) & (4 * qg + e == l16)
-                                vals.append(hit.select(fx.Float32(1.0), fx.Float32(0.0)))
+                                vals.append(
+                                    hit.select(fx.Float32(1.0), fx.Float32(0.0))
+                                )
                             s0.append(Vec.from_elements(vals, fx.Float32))
                 else:
                     has = ((has_w >> ((n % 4) * 8)) & 0xFF) != 0
                     grouped = gn > 1
-                    src = grouped.select(fx.Int64(arg_sin) + fx.Int64(nhg) * STATE_BYTES, fx.Int64(arg_state) + fx.Int64(slot) * i64_slot_bytes + fx.Int64(h) * STATE_BYTES)
+                    src = grouped.select(
+                        fx.Int64(arg_sin) + fx.Int64(nhg) * STATE_BYTES,
+                        fx.Int64(arg_state)
+                        + fx.Int64(slot) * i64_slot_bytes
+                        + fx.Int64(h) * STATE_BYTES,
+                    )
                     ok = grouped | has
                     src_r = _fp(src, STATE_BYTES)
 
                     def rd_s0():
-                        return [buffer_ops.buffer_load(src_r, (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg, vec_width=4, dtype=fx.Float32,
-                                                       mask=ok, cache_modifier=SC1 if foldwalk else 0)
-                                for vt in range_constexpr(nvt) for kt in range_constexpr(8)]
+                        return [
+                            buffer_ops.buffer_load(
+                                src_r,
+                                (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg,
+                                vec_width=4,
+                                dtype=fx.Float32,
+                                mask=ok,
+                                cache_modifier=SC1 if foldwalk else 0,
+                            )
+                            for vt in range_constexpr(nvt)
+                            for kt in range_constexpr(8)
+                        ]
 
                     def unwritten(vs):
                         hit = vs[0][0].bitcast(fx.Int32) == SENTINEL
@@ -317,20 +533,35 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
 
                 if const_expr(not chain):
                     out_r = buffer_ops.create_buffer_resource_from_addr(
-                        arg_out + fx.Int64(tok0 + lo * BT) * (i32_ostride * 2), num_records_bytes=(ntok - lo * BT) * (i32_ostride * 2))
-                    out_lane = ((l16 * i32_ostride + h * D + 16 * vs0 + 4 * qg) * 2) >> 2
+                        arg_out + fx.Int64(tok0 + lo * BT) * (i32_ostride * 2),
+                        num_records_bytes=(ntok - lo * BT) * (i32_ostride * 2),
+                    )
+                    out_lane = (
+                        (l16 * i32_ostride + h * D + 16 * vs0 + 4 * qg) * 2
+                    ) >> 2
 
                 def dma(c, st):
                     rs = _fp(rec_addr(c), RECORD_BYTES)
                     jobs = []
                     for i in range_constexpr(ndma):
+
                         def job(i=i):
                             j = fx.min(wave + i * waves, fx.Int32(pieces - 1))
                             if const_expr(chain):
-                                blk = (j < 16).select(j, (j < 32).select(j + 16, fx.Int32(RECORD_DEC // 1024)))
+                                blk = (j < 16).select(
+                                    j,
+                                    (j < 32).select(
+                                        j + 16, fx.Int32(RECORD_DEC // 1024)
+                                    ),
+                                )
                             else:
                                 blk = j
-                            _dma_piece(rs, lds_base + st * stage + j * 1024, blk * 1024 + lane16)
+                            _dma_piece(
+                                rs,
+                                lds_base + st * stage + j * 1024,
+                                blk * 1024 + lane16,
+                            )
+
                         jobs.append(job)
                     return jobs
 
@@ -340,9 +571,24 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         rs = _fp(rec_addr(c) + (RECORD_U + 2048 * (vs0 + vt)), 2048)
                         for mt in range_constexpr(4):
                             if const_expr(chain):
-                                out.append(buffer_ops.buffer_load(rs, (mt * 64 + lane) * 2, vec_width=2, dtype=fx.Int32, mask=real))
+                                out.append(
+                                    buffer_ops.buffer_load(
+                                        rs,
+                                        (mt * 64 + lane) * 2,
+                                        vec_width=2,
+                                        dtype=fx.Int32,
+                                        mask=real,
+                                    )
+                                )
                             else:
-                                out.append(buffer_ops.buffer_load(rs, (mt * 64 + lane) * 2, vec_width=2, dtype=fx.Int32))
+                                out.append(
+                                    buffer_ops.buffer_load(
+                                        rs,
+                                        (mt * 64 + lane) * 2,
+                                        vec_width=2,
+                                        dtype=fx.Int32,
+                                    )
+                                )
                     return out
 
                 win0 = []
@@ -362,17 +608,35 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                             pending = unwritten(s0)
                             spins = spins + 1
                 u0 = _u_f32(win0[0])
-                extra0 = ([Vec.filled(4, 1.0, fx.Float32) for _ in range_constexpr(8)] if chain
-                          else [Vec.filled(2, 0, fx.Int32) for _ in range_constexpr(nvt * 4)])
+                extra0 = (
+                    [Vec.filled(4, 1.0, fx.Float32) for _ in range_constexpr(8)]
+                    if chain
+                    else [Vec.filled(2, 0, fx.Int32) for _ in range_constexpr(nvt * 4)]
+                )
                 nu = 4 * nvt
-                init = [fx.as_ir_value(x) for x in s0 + u0 + extra0 + [y for w in win0[1:] for y in w]]
+                init = [
+                    fx.as_ir_value(x)
+                    for x in s0 + u0 + extra0 + [y for w in win0[1:] for y in w]
+                ]
                 n_extra = len(extra0)
                 for c, st in range(0, fx.Int64(nch), 1, init=init):
                     ci = fx.Int32(c)
-                    S = [[Vec(st[vt * 8 + kt]) for kt in range_constexpr(8)] for vt in range_constexpr(nvt)]
-                    U = [[Vec(st[nvt * 8 + vt * 4 + mt]) for mt in range_constexpr(4)] for vt in range_constexpr(nvt)]
+                    S = [
+                        [Vec(st[vt * 8 + kt]) for kt in range_constexpr(8)]
+                        for vt in range_constexpr(nvt)
+                    ]
+                    U = [
+                        [Vec(st[nvt * 8 + vt * 4 + mt]) for mt in range_constexpr(4)]
+                        for vt in range_constexpr(nvt)
+                    ]
                     EX = [Vec(st[nvt * 12 + i]) for i in range_constexpr(n_extra)]
-                    win = [[st[nvt * 12 + n_extra + w * nu + i] for i in range_constexpr(nu)] for w in range_constexpr(stages - 2)]
+                    win = [
+                        [
+                            st[nvt * 12 + n_extra + w * nu + i]
+                            for i in range_constexpr(nu)
+                        ]
+                        for w in range_constexpr(stages - 2)
+                    ]
                     fx.rocdl.s_waitcnt(vmcnt=(stages - 2) * (nu + ndma), lgkmcnt=0)
                     barrier()
                     base = lds_base + (ci % stages) * stage + lane16
@@ -380,7 +644,14 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         prow = ((ci - 1) * BT * (i32_ostride * 2)) >> 2
                         for vt in range_constexpr(nvt):
                             for nt_ in range_constexpr(4):
-                                buffer_ops.buffer_store(EX[vt * 4 + nt_], out_r, out_lane + prow + ((nt_ * 16 * (i32_ostride * 2)) >> 2) + 8 * vt)
+                                buffer_ops.buffer_store(
+                                    EX[vt * 4 + nt_],
+                                    out_r,
+                                    out_lane
+                                    + prow
+                                    + ((nt_ * 16 * (i32_ostride * 2)) >> 2)
+                                    + 8 * vt,
+                                )
                     new_raw = load_u(ci + stages - 1)
                     jobs = dma(ci + stages - 1, (ci + stages - 1) % stages)
                     sched_barrier()
@@ -392,21 +663,31 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         tasks.append(("V", 0, 0, 0))
                         for ksp in range_constexpr(2):
                             for kt in range_constexpr(8):
-                                tasks.append(("K", kt, ksp, CHAIN_KGT + (kt * 2 + ksp) * 1024))
+                                tasks.append(
+                                    ("K", kt, ksp, CHAIN_KGT + (kt * 2 + ksp) * 1024)
+                                )
                         dec_off = CHAIN_DEC
                     else:
                         for ks in range_constexpr(4):
                             for mt in range_constexpr(4):
-                                tasks.append(("W", mt, ks, RECORD_W + (mt * 4 + ks) * 1024))
+                                tasks.append(
+                                    ("W", mt, ks, RECORD_W + (mt * 4 + ks) * 1024)
+                                )
                             for nt_ in range_constexpr(4):
-                                tasks.append(("Q", nt_, ks, RECORD_QG + (nt_ * 4 + ks) * 1024))
+                                tasks.append(
+                                    ("Q", nt_, ks, RECORD_QG + (nt_ * 4 + ks) * 1024)
+                                )
                         tasks.append(("V", 0, 0, 0))
                         for ksp in range_constexpr(2):
                             for nt_ in range_constexpr(2 * ksp, 4):
-                                tasks.append(("A", nt_, ksp, RECORD_AQK + (nt_ * 2 + ksp) * 1024))
+                                tasks.append(
+                                    ("A", nt_, ksp, RECORD_AQK + (nt_ * 2 + ksp) * 1024)
+                                )
                         for ksp in range_constexpr(2):
                             for kt in range_constexpr(8):
-                                tasks.append(("K", kt, ksp, RECORD_KGT + (kt * 2 + ksp) * 1024))
+                                tasks.append(
+                                    ("K", kt, ksp, RECORD_KGT + (kt * 2 + ksp) * 1024)
+                                )
                         dec_off = RECORD_DEC
                     if const_expr(skeleton):
                         tasks = []
@@ -417,10 +698,21 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         i = reads[r]
                         frags[i] = lds_load4(base + tasks[i][3])
 
-                    vn = [[U[vt][mt] for mt in range_constexpr(4)] for vt in range_constexpr(nvt)]
-                    ob = [[Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(4)] for _ in range_constexpr(nvt)]
+                    vn = [
+                        [U[vt][mt] for mt in range_constexpr(4)]
+                        for vt in range_constexpr(nvt)
+                    ]
+                    ob = [
+                        [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(4)]
+                        for _ in range_constexpr(nvt)
+                    ]
                     sf = {}
-                    s_new = [[S[vt][kt] for kt in range_constexpr(8)] if skeleton else [None] * 8 for vt in range_constexpr(nvt)]
+                    s_new = [
+                        [S[vt][kt] for kt in range_constexpr(8)]
+                        if skeleton
+                        else [None] * 8
+                        for vt in range_constexpr(nvt)
+                    ]
                     vnf = []
                     d4s = None
                     nread = len(reads)
@@ -436,29 +728,49 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                             if r + depth < nread:
                                 rd(r + depth)
                             if r == 2:
-                                d4s = [lds_load4(base - lane16 + dec_off + kt * 64 + qg * 16).bitcast(fx.Float32) for kt in range_constexpr(8)]
+                                d4s = [
+                                    lds_load4(
+                                        base - lane16 + dec_off + kt * 64 + qg * 16
+                                    ).bitcast(fx.Float32)
+                                    for kt in range_constexpr(8)
+                                ]
                             f = frags[i]
                             if kind == "W" and tk[1] == 0:
                                 for vt in range_constexpr(nvt):
-                                    sf[(vt, tk[2])] = _pack(S[vt][2 * tk[2]], S[vt][2 * tk[2] + 1])
+                                    sf[(vt, tk[2])] = _pack(
+                                        S[vt][2 * tk[2]], S[vt][2 * tk[2] + 1]
+                                    )
                             if kind == "W":
                                 for vt in range_constexpr(nvt):
-                                    vn[vt][tk[1]] = mfma(f, sf[(vt, tk[2])], vn[vt][tk[1]])
+                                    vn[vt][tk[1]] = mfma(
+                                        f, sf[(vt, tk[2])], vn[vt][tk[1]]
+                                    )
                             elif kind == "Q":
                                 for vt in range_constexpr(nvt):
-                                    ob[vt][tk[1]] = mfma(sf[(vt, tk[2])], f, ob[vt][tk[1]])
+                                    ob[vt][tk[1]] = mfma(
+                                        sf[(vt, tk[2])], f, ob[vt][tk[1]]
+                                    )
                             elif kind == "A":
                                 for vt in range_constexpr(nvt):
-                                    ob[vt][tk[1]] = mfma(vnf[vt][tk[2]], f, ob[vt][tk[1]])
+                                    ob[vt][tk[1]] = mfma(
+                                        vnf[vt][tk[2]], f, ob[vt][tk[1]]
+                                    )
                             else:
                                 for vt in range_constexpr(nvt):
-                                    s_new[vt][tk[1]] = mfma(f, vnf[vt][tk[2]], s_new[vt][tk[1]])
+                                    s_new[vt][tk[1]] = mfma(
+                                        f, vnf[vt][tk[2]], s_new[vt][tk[1]]
+                                    )
                         else:
                             for kt in range_constexpr(8):
                                 for vt in range_constexpr(nvt):
                                     s_new[vt][kt] = S[vt][kt] * d4s[kt]
                             for vt in range_constexpr(nvt):
-                                vnf.append([_pack(vn[vt][2 * ksp], vn[vt][2 * ksp + 1]) for ksp in range_constexpr(2)])
+                                vnf.append(
+                                    [
+                                        _pack(vn[vt][2 * ksp], vn[vt][2 * ksp + 1])
+                                        for ksp in range_constexpr(2)
+                                    ]
+                                )
                         if jobs:
                             jobs.pop(0)()
                         sched_barrier()
@@ -466,20 +778,55 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                         jb()
                     u_next = _u_f32(win[0] if stages > 2 else new_raw)
                     if const_expr(chain):
-                        ex_next = [EX[kt] if skeleton else EX[kt] * d4s[kt] for kt in range_constexpr(8)]
+                        ex_next = [
+                            EX[kt] if skeleton else EX[kt] * d4s[kt]
+                            for kt in range_constexpr(8)
+                        ]
                     else:
-                        ex_next = [Vec(ob[vt][nt_].to(fx.BFloat16).bitcast(fx.Int32)) for vt in range_constexpr(nvt) for nt_ in range_constexpr(4)]
+                        ex_next = [
+                            Vec(ob[vt][nt_].to(fx.BFloat16).bitcast(fx.Int32))
+                            for vt in range_constexpr(nvt)
+                            for nt_ in range_constexpr(4)
+                        ]
                     if const_expr(ckpt):
-                        hit = ((ci + lo + 1) * BT == ck_off) & (ck_row >= 0) & (ck_off > 0)
-                        ck_r = _fp(arg_ck + fx.Int64(fx.max(ck_row, fx.Int32(0))) * i64_ck_row_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
+                        hit = (
+                            ((ci + lo + 1) * BT == ck_off)
+                            & (ck_row >= 0)
+                            & (ck_off > 0)
+                        )
+                        ck_r = _fp(
+                            arg_ck
+                            + fx.Int64(fx.max(ck_row, fx.Int32(0))) * i64_ck_row_bytes
+                            + fx.Int64(h) * STATE_BYTES,
+                            STATE_BYTES,
+                        )
                         for vt in range_constexpr(nvt):
                             for kt in range_constexpr(8):
-                                buffer_ops.buffer_store(s_new[vt][kt], ck_r, (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg, mask=hit)
-                    results = yield ([fx.as_ir_value(s_new[vt][kt]) for vt in range_constexpr(nvt) for kt in range_constexpr(8)]
-                                     + [fx.as_ir_value(x) for x in u_next] + [fx.as_ir_value(x) for x in ex_next]
-                                     + [fx.as_ir_value(y) for w in (win[1:] + [new_raw] if stages > 2 else []) for y in w])
+                                buffer_ops.buffer_store(
+                                    s_new[vt][kt],
+                                    ck_r,
+                                    (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg,
+                                    mask=hit,
+                                )
+                    results = yield (
+                        [
+                            fx.as_ir_value(s_new[vt][kt])
+                            for vt in range_constexpr(nvt)
+                            for kt in range_constexpr(8)
+                        ]
+                        + [fx.as_ir_value(x) for x in u_next]
+                        + [fx.as_ir_value(x) for x in ex_next]
+                        + [
+                            fx.as_ir_value(y)
+                            for w in (win[1:] + [new_raw] if stages > 2 else [])
+                            for y in w
+                        ]
+                    )
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                fin = [[Vec(results[vt * 8 + kt]) for kt in range_constexpr(8)] for vt in range_constexpr(nvt)]
+                fin = [
+                    [Vec(results[vt * 8 + kt]) for kt in range_constexpr(8)]
+                    for vt in range_constexpr(nvt)
+                ]
                 if const_expr(chain):
                     aprod = [Vec(results[nvt * 12 + kt]) for kt in range_constexpr(8)]
                     gb_r = _fp(arg_gb + fx.Int64(nhg) * STATE_BYTES, STATE_BYTES)
@@ -488,7 +835,11 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                     if real:
                         for vt in range_constexpr(nvt):
                             for kt in range_constexpr(8):
-                                buffer_ops.buffer_store(fin[vt][kt], gb_r, (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg)
+                                buffer_ops.buffer_store(
+                                    fin[vt][kt],
+                                    gb_r,
+                                    (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg,
+                                )
                     else:
                         # C = M - diag(A) as bf16 into LDS, C^T [k'][j]; then the fold's A fragments
                         for vt in range_constexpr(nvt):
@@ -500,8 +851,15 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                                     val = diag.select(val - aprod[kt][e], val)
                                     jl = 16 * (wave * nvt + vt) + l16
                                     kk = 16 * kt + 4 * qg + e
-                                    word = Vec.from_elements([val, val], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-                                    lds_store_i16(lds_base + (kk * ct_pitch + jl) * 2, fx.Int32(word[0]))
+                                    word = (
+                                        Vec.from_elements([val, val], fx.Float32)
+                                        .to(fx.BFloat16)
+                                        .bitcast(fx.Int32)
+                                    )
+                                    lds_store_i16(
+                                        lds_base + (kk * ct_pitch + jl) * 2,
+                                        fx.Int32(word[0]),
+                                    )
                         fx.rocdl.s_waitcnt(lgkmcnt=0)
                         barrier()
                         ksl = nsl // 2
@@ -511,25 +869,52 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
                                 ktp = f // ksl
                                 kl = f % ksl
                                 kk = 16 * ktp + l16
-                                lo4 = lds_load2(lds_base + (kk * ct_pitch + 32 * kl + 4 * qg) * 2)
-                                hi4 = lds_load2(lds_base + (kk * ct_pitch + 32 * kl + 16 + 4 * qg) * 2)
-                                frag = Vec.from_elements([lo4[0], lo4[1], hi4[0], hi4[1]], fx.Int32)
+                                lo4 = lds_load2(
+                                    lds_base + (kk * ct_pitch + 32 * kl + 4 * qg) * 2
+                                )
+                                hi4 = lds_load2(
+                                    lds_base
+                                    + (kk * ct_pitch + 32 * kl + 16 + 4 * qg) * 2
+                                )
+                                frag = Vec.from_elements(
+                                    [lo4[0], lo4[1], hi4[0], hi4[1]], fx.Int32
+                                )
                                 ksg = (sg * nsl - 8) // 2 + kl
-                                buffer_ops.buffer_store(frag, gc_r, ((ktp * 4 + ksg) * 64 + lane) * 4)
+                                buffer_ops.buffer_store(
+                                    frag, gc_r, ((ktp * 4 + ksg) * 64 + lane) * 4
+                                )
                         if (vs0 == 8) & (l16 == 0):
                             for kt in range_constexpr(8):
-                                buffer_ops.buffer_store(aprod[kt], ga_r, 16 * kt + 4 * qg)
+                                buffer_ops.buffer_store(
+                                    aprod[kt], ga_r, 16 * kt + 4 * qg
+                                )
                 else:
                     last = g == gn - 1
                     if last:
-                        dst_r = _fp(arg_state + fx.Int64(slot) * i64_slot_bytes + fx.Int64(h) * STATE_BYTES, STATE_BYTES)
+                        dst_r = _fp(
+                            arg_state
+                            + fx.Int64(slot) * i64_slot_bytes
+                            + fx.Int64(h) * STATE_BYTES,
+                            STATE_BYTES,
+                        )
                         for vt in range_constexpr(nvt):
                             for kt in range_constexpr(8):
-                                buffer_ops.buffer_store(fin[vt][kt], dst_r, (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg)
+                                buffer_ops.buffer_store(
+                                    fin[vt][kt],
+                                    dst_r,
+                                    (16 * (vs0 + vt) + l16) * D + 16 * kt + 4 * qg,
+                                )
                     lrow = ((nch - 1) * BT * (i32_ostride * 2)) >> 2
                     for vt in range_constexpr(nvt):
                         for nt_ in range_constexpr(4):
-                            buffer_ops.buffer_store(Vec(results[nvt * 12 + vt * 4 + nt_]), out_r, out_lane + lrow + ((nt_ * 16 * (i32_ostride * 2)) >> 2) + 8 * vt)
+                            buffer_ops.buffer_store(
+                                Vec(results[nvt * 12 + vt * 4 + nt_]),
+                                out_r,
+                                out_lane
+                                + lrow
+                                + ((nt_ * 16 * (i32_ostride * 2)) >> 2)
+                                + 8 * vt,
+                            )
 
     @flyc.jit
     def launch(
@@ -557,8 +942,33 @@ def compile_scan(waves: int, nvt: int, chain: bool, stages: int = 2, ckpt: bool 
         i32_nbfold: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(arg_ws, i32_nc, arg_state, i64_slot_bytes, arg_sidx, arg_has, arg_cu, arg_choff, arg_out, i32_ostride, arg_gb, arg_gc,
-               arg_ga, arg_sin, i32_groups, i32_minc, i32_npairs, arg_ck, i64_ck_row_bytes, arg_ckoff, arg_ckrow, i32_nbfold).launch(
-            grid=(i32_nbfold + ((i32_npairs * i32_groups + 7) // 8) * 8 * ngrp, 1, 1), block=(nthreads, 1, 1), stream=stream)
+        kernel(
+            arg_ws,
+            i32_nc,
+            arg_state,
+            i64_slot_bytes,
+            arg_sidx,
+            arg_has,
+            arg_cu,
+            arg_choff,
+            arg_out,
+            i32_ostride,
+            arg_gb,
+            arg_gc,
+            arg_ga,
+            arg_sin,
+            i32_groups,
+            i32_minc,
+            i32_npairs,
+            arg_ck,
+            i64_ck_row_bytes,
+            arg_ckoff,
+            arg_ckrow,
+            i32_nbfold,
+        ).launch(
+            grid=(i32_nbfold + ((i32_npairs * i32_groups + 7) // 8) * 8 * ngrp, 1, 1),
+            block=(nthreads, 1, 1),
+            stream=stream,
+        )
 
     return launch
