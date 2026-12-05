@@ -151,7 +151,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the runtime optimizations accompanying the AMD monokernels (`--enable-amd-monokernel`) for speculative decoding on ROCm: `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY` and `SGLANG_OPT_DFLASH_COMMIT_METADATA`. Unset child switches follow this value (or their NVIDIA runtime master); explicitly set child values take precedence, including `0`. This does not enable the monokernels themselves.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the runtime optimizations accompanying the AMD monokernels (`--enable-amd-monokernel`) for speculative decoding on ROCm: `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`, `SGLANG_OPT_DFLASH_COMMIT_METADATA` and `SGLANG_OPT_ROCM_MLA_FP8_CAST_ON_WRITE`. Unset child switches follow this value (or their NVIDIA runtime master); explicitly set child values take precedence, including `0`. This does not enable the monokernels themselves.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>

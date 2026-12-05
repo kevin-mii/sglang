@@ -1280,6 +1280,11 @@ class Envs:
     # decode without runtime permutes.
     SGLANG_AITER_KV_CACHE_LAYOUT = EnvStr("nhd")
     SGLANG_ROCM_FUSED_DECODE_MLA = EnvBool(False)
+    # Raw-fp8 MLA pools outside DSA (the DFLASH draft KV): cast bf16 rows to fp8 in the
+    # scatter kernel instead of two torch casts ahead of it. Unset follows the AMD master.
+    SGLANG_OPT_ROCM_MLA_FP8_CAST_ON_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
+    )
     # Apply RoPE inside the ROCm fused MLA decode kernel instead of before it.
     SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION = EnvBool(True)
     # Send Qwen3.8's 512-expert softmax router back to aiter `fused_topk`
