@@ -2036,6 +2036,10 @@ class Envs:
     # Domino corrector rollout: six launches a block (fused residual + RMSNorm +
     # GEMM steps) instead of twelve; changes the drafts' GEMM summation order.
     SGLANG_DOMINO_FUSED_ROLLOUT = EnvBool(False)
+    # With it: the output head's norm, state GEMV and SiLU in one launch a slot.
+    SGLANG_DOMINO_FUSED_ROLLOUT_HEAD = EnvBool(False)
+    # With it: a slot's token gather-and-add inside its first launch (bitwise).
+    SGLANG_DOMINO_FUSED_ROLLOUT_GATHER = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

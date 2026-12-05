@@ -137,8 +137,30 @@ def _fused_rollout(x: torch.Tensor, rows: int, width: int, head_dim: int) -> boo
     )
 
 
+def _fused_head_ok(state_t: torch.Tensor) -> bool:
+    from sglang.srt.environ import envs
+
+    width, emb = state_t.shape
+    return (
+        envs.SGLANG_DOMINO_FUSED_ROLLOUT_HEAD.get()
+        and width & (width - 1) == 0
+        and (emb % 64 == 0 or emb & (emb - 1) == 0)
+    )
+
+
+def _fused_gather_ok(token_inputs, slot_inputs) -> bool:
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_DOMINO_FUSED_ROLLOUT_GATHER.get()
+        and token_inputs.is_contiguous()
+        and token_inputs.dtype == slot_inputs.dtype
+        and slot_inputs.stride(-1) == 1
+    )
+
+
 def _fused_slot_blocks(
-    corrector, plan, flat, history, i, context_kv, context_valid, heads
+    corrector, plan, flat, history, i, context_kv, context_valid, heads, gather=None
 ) -> torch.Tensor:
     """Slot ``i`` through every block, fused (domino_rollout_fused); returns the
     streams [rows, width] after the last block."""
@@ -159,6 +181,7 @@ def _fused_slot_blocks(
             norms.self_norm.weight,
             norms.self_norm.eps,
             block.query_key_value_t[i],
+            gather=gather if j == 0 else None,
         )
         attended = corrector_history_attention(
             qkv.view(bs, 2, 3 * width), history[j], i, heads=heads
@@ -366,12 +389,19 @@ class TransformerCorrector(nn.Module):
         picks, q_rows = [], []
         fused = _fused_rollout(hidden_query, bs * 2, width, head_dim)
         for i in range(num_slots):
-            streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
-            flat = streams.view(bs * 2, width)
+            if fused and _fused_gather_ok(token_inputs, slot_inputs):
+                # the gather-and-add below, inside the first block's first launch
+                flat = slot_inputs.new_empty((bs * 2, width))
+                gather = (token_inputs, previous, slot_inputs[:, i])
+            else:
+                streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
+                flat = streams.view(bs * 2, width)
+                gather = None
             if fused:
                 flat = _fused_slot_blocks(
-                    self, plan, flat, history, i, context_kv, context_valid, heads
-                )
+                    self, plan, flat, history, i, context_kv, context_valid, heads,
+                    gather=gather,
+                )  # fmt: skip
                 streams = flat.view(bs, 2, width)
             for j, (block, norms) in enumerate(
                 () if fused else zip(plan.blocks, self.blocks)
@@ -409,10 +439,28 @@ class TransformerCorrector(nn.Module):
             if i < num_unary_slots:
                 previous = unary_picks[:, i]
             else:
-                state = _rms_norm(streams[:, 1].to(wide), self.output_norm)
-                correction = embed_proj[1](
-                    torch.addmm(hidden_part[:, i], state, state_t)
-                )
+                if (
+                    fused
+                    and wide == torch.float32
+                    and isinstance(embed_proj[1], nn.SiLU)
+                    and _fused_head_ok(state_t)
+                ):
+                    from sglang.kernels.ops.speculative.domino_rollout_fused import (
+                        corrector_head_correction,
+                    )
+
+                    correction = corrector_head_correction(
+                        streams,
+                        self.output_norm.weight,
+                        self.output_norm.eps,
+                        hidden_part[:, i],
+                        state_t,
+                    )
+                else:
+                    state = _rms_norm(streams[:, 1].to(wide), self.output_norm)
+                    correction = embed_proj[1](
+                        torch.addmm(hidden_part[:, i], state, state_t)
+                    )
                 scores = unary_scores[:, i - num_unary_slots]
                 if candidate_ids is None:
                     previous = (

@@ -40,12 +40,35 @@ def _stage_kernel(
     HAS_RES: tl.constexpr,
     ACT: tl.constexpr,
     BM: tl.constexpr,
+    TOK=None,  # with HAS_GATHER: [vocab, WIDTH] token table
+    PREV=None,  # [batch] token ids
+    SLOT_IN=None,  # request b, stream s at SLOT_IN + b * sb + s * ss
+    sb=0,
+    ss=0,
+    HAS_GATHER: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     r = tl.arange(0, BM)
     rmask = r < rows
     c = tl.arange(0, WIDTH)
-    x = tl.load(X + r[:, None] * WIDTH + c[None, :], mask=rmask[:, None], other=0.0)
+    if HAS_GATHER:
+        # streams = token_inputs[previous][:, None] + slot_inputs[:, i]; program 0
+        # stores them to X
+        b = r // 2
+        prev = tl.load(PREV + b, mask=rmask, other=0).to(tl.int64)
+        tok = tl.load(
+            TOK + prev[:, None] * WIDTH + c[None, :], mask=rmask[:, None], other=0.0
+        )
+        add = tl.load(
+            SLOT_IN + b[:, None] * sb + (r % 2)[:, None] * ss + c[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+        )
+        x = (tok.to(tl.float32) + add.to(tl.float32)).to(X.dtype.element_ty)
+        if pid == 0:
+            tl.store(X + r[:, None] * WIDTH + c[None, :], x, mask=rmask[:, None])
+    else:
+        x = tl.load(X + r[:, None] * WIDTH + c[None, :], mask=rmask[:, None], other=0.0)
     if HAS_RES:
         acc = tl.zeros([BM, WIDTH], tl.float32)
         for k0 in range(0, KR, BK):
@@ -135,6 +158,7 @@ def corrector_stage(
     w_res: torch.Tensor | None = None,
     x_out: torch.Tensor | None = None,
     act: bool = False,
+    gather: tuple | None = None,
 ) -> torch.Tensor:
     """[x_out = x + res_in @ w_res], then rmsnorm(x_out) @ w_out (SiLU-and-mul of
     its two halves with ``act``). Weights are input-major and contiguous."""
@@ -149,6 +173,22 @@ def corrector_stage(
         assert res_in.is_contiguous() and w_res.shape == (res_in.shape[1], width)
     tn = 32 if act else 64
     assert out_cols % tn == 0
+    gather_kw = {}
+    if gather is not None:
+        # (token_table [vocab, width], previous [batch], slot_inputs [batch, 2, width]):
+        # x is written with their gather-and-add instead of read
+        assert not has_res
+        table, previous, slot_in = gather
+        assert table.is_contiguous() and slot_in.stride(-1) == 1
+        assert table.dtype == x.dtype == slot_in.dtype
+        gather_kw = dict(
+            TOK=table,
+            PREV=previous,
+            SLOT_IN=slot_in,
+            sb=slot_in.stride(0),
+            ss=slot_in.stride(1),
+            HAS_GATHER=True,
+        )
     _stage_kernel[(out_cols // tn,)](
         x,
         res_in if has_res else x,
@@ -167,6 +207,7 @@ def corrector_stage(
         HAS_RES=has_res,
         ACT=act,
         BM=MAX_ROWS,
+        **gather_kw,
         num_warps=4,
     )
     return out
@@ -181,3 +222,54 @@ def corrector_residual(x: torch.Tensor, h: torch.Tensor, w: torch.Tensor) -> Non
         x, h, w, rows, WIDTH=width, KR=h.shape[1], TN=tn, BK=64, BM=MAX_ROWS,
         num_warps=4,
     )  # fmt: skip
+
+
+@triton.jit
+def _head_correction_kernel(
+    S,  # [batch, 2, WIDTH] streams (activation dtype); stream 1 is read
+    NORM_W,  # [WIDTH]
+    HP,  # hidden_part slot row: request b at HP + b * hp_stride, [EMB] FP32
+    hp_stride,
+    WT,  # state_t[k, e] at WT + k * wt_k + e * wt_e, FP32
+    wt_k,
+    wt_e,
+    OUT,  # [batch, EMB] FP32
+    EPS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    EMB: tl.constexpr,
+    TE: tl.constexpr,
+):
+    # silu(hidden_part + rmsnorm_fp32(streams[:, 1].float()) @ state_t): the
+    # output head's correction for one request and a tile of its columns.
+    b = tl.program_id(0)
+    e = tl.program_id(1) * TE + tl.arange(0, TE)
+    c = tl.arange(0, WIDTH)
+    x = tl.load(S + (b * 2 + 1) * WIDTH + c).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, axis=0) / WIDTH + EPS)
+    state = (x * inv) * tl.load(NORM_W + c).to(tl.float32)
+    w = tl.load(WT + c[:, None] * wt_k + e[None, :] * wt_e)
+    pre = tl.load(HP + b * hp_stride + e) + tl.sum(state[:, None] * w, axis=0)
+    tl.store(OUT + b * EMB + e, pre / (1.0 + tl.exp(-pre)))
+
+
+def corrector_head_correction(
+    streams: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hidden_part_slot: torch.Tensor,
+    state_t: torch.Tensor,
+) -> torch.Tensor:
+    """SiLU(hidden_part_slot + rmsnorm_fp32(streams[:, 1].float()) @ state_t), [batch,
+    emb] FP32: the output head's correction input, one launch."""
+    bs, _, width = streams.shape
+    emb = state_t.shape[1]
+    assert streams.is_contiguous() and state_t.dtype == torch.float32
+    assert hidden_part_slot.dtype == torch.float32 and hidden_part_slot.stride(-1) == 1
+    out = torch.empty((bs, emb), dtype=torch.float32, device=streams.device)
+    te = 64 if emb % 64 == 0 else emb
+    _head_correction_kernel[(bs, emb // te)](
+        streams, norm_weight, hidden_part_slot, hidden_part_slot.stride(0),
+        state_t, state_t.stride(0), state_t.stride(1), out,
+        EPS=eps, WIDTH=width, EMB=emb, TE=te, num_warps=4,
+    )  # fmt: skip
+    return out
