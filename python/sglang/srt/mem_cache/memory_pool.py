@@ -5346,6 +5346,29 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             "door means an attention backend took a write path that never "
             "declared which loc space it emits."
         )
+        dst = self.kv_buffer[layer_id - self.start_layer]
+        if (
+            self.rocm_fp8_cast_on_write
+            and envs.SGLANG_OPT_ROCM_MLA_FP8_CAST_ON_WRITE_ROWS.get()
+            and cache_k.dtype == torch.bfloat16
+            and cache_k.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
+            and self.qk_rope_head_dim > 0
+            and cache_k.stride(-1) == 1
+            and paged_layout(dst) is None
+            and not get_parallel().dcp_enabled
+        ):
+            # the cast and the index_put as one launch, as set_mla_kv_buffer's
+            # cast-on-write door writes the same rows
+            k2 = cache_k.reshape(cache_k.shape[0], -1)
+            set_mla_kv_buffer_triton_fp8_quant(
+                dst,
+                loc,
+                k2[:, : self.kv_lora_rank],
+                k2[:, self.kv_lora_rank :],
+                self.dtype,
+                reserved_skip_index=-1,
+            )
+            return
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
 
