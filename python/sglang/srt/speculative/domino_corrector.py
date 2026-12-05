@@ -120,6 +120,84 @@ def _context_attention(
     return torch.einsum("bshw,bwhd->bshd", probs, value).flatten(2).to(query.dtype)
 
 
+def _fused_rollout(x: torch.Tensor, rows: int, width: int, head_dim: int) -> bool:
+    """Whether a slot's blocks run as domino_rollout_fused's six launches each."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_DOMINO_FUSED_ROLLOUT.get():
+        return False
+    from sglang.kernels.ops.speculative import domino_rollout_fused as drf
+
+    return (
+        _fused_attention(x, head_dim)
+        and x.dtype == torch.bfloat16
+        and 0 < rows <= drf.MAX_ROWS
+        and width >= 64
+        and width & (width - 1) == 0
+    )
+
+
+def _fused_slot_blocks(
+    corrector, plan, flat, history, i, context_kv, context_valid, heads
+) -> torch.Tensor:
+    """Slot ``i`` through every block, fused (domino_rollout_fused); returns the
+    streams [rows, width] after the last block."""
+    from sglang.kernels.ops.speculative.domino_corrector import (
+        corrector_context_attention,
+        corrector_history_attention,
+    )
+    from sglang.kernels.ops.speculative.domino_rollout_fused import (
+        corrector_residual,
+        corrector_stage,
+    )
+
+    rows, width = flat.shape
+    bs = rows // 2
+    for j, (block, norms) in enumerate(zip(plan.blocks, corrector.blocks)):
+        qkv = corrector_stage(
+            flat,
+            norms.self_norm.weight,
+            norms.self_norm.eps,
+            block.query_key_value_t[i],
+        )
+        attended = corrector_history_attention(
+            qkv.view(bs, 2, 3 * width), history[j], i, heads=heads
+        )
+        after_self = torch.empty_like(flat)
+        query = corrector_stage(
+            flat,
+            norms.cross_norm.weight,
+            norms.cross_norm.eps,
+            block.cross_query_t[i],
+            res_in=attended.view(rows, width),
+            w_res=block.self_out_t,
+            x_out=after_self,
+        )
+        attended = corrector_context_attention(
+            query.view(bs, 2, width),
+            context_kv,
+            context_valid,
+            plan.context_cos,
+            plan.context_sin,
+            layer=j,
+            heads=heads,
+        )
+        after_cross = torch.empty_like(flat)
+        hidden_mlp = corrector_stage(
+            after_self,
+            norms.mlp_norm.weight,
+            norms.mlp_norm.eps,
+            block.gate_up_t,
+            res_in=attended.view(rows, width),
+            w_res=block.cross_out_t,
+            x_out=after_cross,
+            act=True,
+        )
+        corrector_residual(after_cross, hidden_mlp, block.down_t)
+        flat = after_cross
+    return flat
+
+
 class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
     """How each request of a block draws its proposals."""
 
@@ -286,10 +364,18 @@ class TransformerCorrector(nn.Module):
         ]
         previous = anchors
         picks, q_rows = [], []
+        fused = _fused_rollout(hidden_query, bs * 2, width, head_dim)
         for i in range(num_slots):
             streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
             flat = streams.view(bs * 2, width)
-            for j, (block, norms) in enumerate(zip(plan.blocks, self.blocks)):
+            if fused:
+                flat = _fused_slot_blocks(
+                    self, plan, flat, history, i, context_kv, context_valid, heads
+                )
+                streams = flat.view(bs, 2, width)
+            for j, (block, norms) in enumerate(
+                () if fused else zip(plan.blocks, self.blocks)
+            ):
                 inputs = _rms_norm(streams, norms.self_norm)
                 attended = _history_attention(
                     torch.matmul(inputs, block.query_key_value_t[i]),

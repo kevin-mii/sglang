@@ -2033,6 +2033,9 @@ class Envs:
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Domino corrector rollout: six launches a block (fused residual + RMSNorm +
+    # GEMM steps) instead of twelve; changes the drafts' GEMM summation order.
+    SGLANG_DOMINO_FUSED_ROLLOUT = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
