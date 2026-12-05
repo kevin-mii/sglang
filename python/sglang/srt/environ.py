@@ -2050,6 +2050,9 @@ class Envs:
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         _or_amd_mono_runtime(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get)
     )
+    # Triton backend target-verify graph metadata (qo / kv / mask / window indptrs)
+    # in one launch instead of its arange, cumsum and copy launches.
+    SGLANG_OPT_TRITON_VERIFY_METADATA_FUSED = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
