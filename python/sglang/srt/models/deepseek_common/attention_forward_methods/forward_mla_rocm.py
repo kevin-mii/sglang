@@ -380,7 +380,14 @@ def rocm_absorb_v_bmm(
                 and _vab.covered(attn_output, attn.w_vc)
             ):
                 # the monokernel's decode-sized batch: one launch, what the bmm writes
-                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
+                _gate = None
+                _take = getattr(attn, "take_output_gate_for_v_absorb", None)
+                if _take is not None and envs.SGLANG_K3_FUSED_ABSORB_GATE.get():
+                    # Kimi K3's x * sigmoid(gate) in the absorb's epilogue
+                    _gate = _take(
+                        attn_output.shape[0], attn.num_local_heads * attn.w_vc.shape[2]
+                    )
+                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf, gate=_gate)
             elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
             ):
