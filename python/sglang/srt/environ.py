@@ -2020,7 +2020,7 @@ class Envs:
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _or_amd_mono_runtime(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get)
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
