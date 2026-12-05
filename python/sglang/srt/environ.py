@@ -2136,6 +2136,11 @@ class Envs:
     # mamba pool ratio accordingly. Frees one resident slot per running request,
     # raising max_running_requests. Off = original locking + ratio (escape hatch).
     SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK = EnvBool(False)
+    # The post-verify conv-window scatter reads its int32 / int64 index tensors as they
+    # are and its scratch rows implicitly. Unset follows the AMD master.
+    SGLANG_OPT_CONV_WINDOW_SCATTER_RAW_INDICES = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
+    )
     # Hybrid-SSM PD decode with --disaggregation-decode-enable-radix-cache: the
     # radix tree keeps FULL KV only, since prefill sends each request's final
     # recurrent state and no tree-held state is ever read. Unset: the model's
