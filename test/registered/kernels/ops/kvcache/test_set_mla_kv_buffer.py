@@ -14,6 +14,7 @@ from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
     can_use_set_mla_kv_buffer,
     set_mla_kv_buffer,
 )
+from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -332,6 +333,52 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
     )
 
     torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    "fp8_dtype", [torch.float8_e4m3fn, torch.float8_e4m3fnuz], ids=["fn", "fnuz"]
+)
+def test_set_mla_kv_buffer_triton_fp8_quant_saturates_out_of_range(fp8_dtype):
+    """The in-kernel BF16 -> FP8 cast is torch's on every in-range value (rounding
+    ties and subnormals included) and saturates past the range, where torch's eager
+    cast on ROCm writes NaN (0x7F for e4m3fn, 0x80 for e4m3fnuz). Infinity saturates
+    too for e4m3fn; for e4m3fnuz the kernel writes NaN."""
+    edge = [448.0, 464.0, 480.0, 496.0, 1e3, 6e4, 3e38, 240.0, 0.0, 1e-3, 2e-3, 1e-4]
+    edge += [1.0625, 1.1875, 15.5, 0.0146484375]
+    values = torch.tensor(
+        [float("inf"), -float("inf")] + edge + [-v for v in edge], dtype=torch.bfloat16
+    )
+    wide = torch.randn(4096, dtype=torch.bfloat16) * 300
+    values = torch.cat((values, wide)).to(DEVICE)
+    n = (values.numel() + TRITON_NOPE_DIM + TRITON_ROPE_DIM - 1) // (
+        TRITON_NOPE_DIM + TRITON_ROPE_DIM
+    )
+    rows = torch.zeros(
+        n, TRITON_NOPE_DIM + TRITON_ROPE_DIM, dtype=torch.bfloat16, device=DEVICE
+    )
+    rows.view(-1)[: values.numel()] = values
+    cache_k_nope = rows[:, None, :TRITON_NOPE_DIM].contiguous()
+    cache_k_rope = rows[:, None, TRITON_NOPE_DIM:].contiguous()
+    kv_buffer = torch.zeros(
+        (CACHE_SIZE, 1, TRITON_NOPE_DIM + TRITON_ROPE_DIM),
+        dtype=torch.uint8,
+        device=DEVICE,
+    )
+    loc = torch.arange(1, n + 1, dtype=torch.int64, device=DEVICE)
+
+    set_mla_kv_buffer_triton_fp8_quant(
+        kv_buffer, loc, cache_k_nope, cache_k_rope, fp8_dtype
+    )
+
+    got = kv_buffer[1 : n + 1, 0]
+    expected = saturate_to_fp8_range(rows, fp8_dtype).to(fp8_dtype).view(torch.uint8)
+    if fp8_dtype == torch.float8_e4m3fnuz:
+        expected[0, :2] = 0x80
+    mismatch = (got != expected).nonzero()
+    assert mismatch.numel() == 0, [
+        (float(rows[i, j]), int(got[i, j]), int(expected[i, j]))
+        for i, j in mismatch[:16].tolist()
+    ]
 
 
 def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():

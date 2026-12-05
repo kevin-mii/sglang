@@ -1281,7 +1281,8 @@ class Envs:
     SGLANG_AITER_KV_CACHE_LAYOUT = EnvStr("nhd")
     SGLANG_ROCM_FUSED_DECODE_MLA = EnvBool(False)
     # Raw-fp8 MLA pools outside DSA (the DFLASH draft KV): cast bf16 rows to fp8 in the
-    # scatter kernel instead of two torch casts ahead of it. Unset follows the AMD master.
+    # scatter kernel instead of two torch casts ahead of it; values past the fp8 range
+    # saturate where the torch cast writes NaN. Unset follows the AMD master.
     SGLANG_OPT_ROCM_MLA_FP8_CAST_ON_WRITE = EnvBool(
         SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
     )
