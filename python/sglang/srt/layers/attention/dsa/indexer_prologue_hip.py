@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -88,6 +89,15 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
+        if (
+            fuse_k_norm
+            and not indexer.fp4_index_k
+            and envs.SGLANG_DSA_FUSED_INDEXER_FRONT.get()
+        ):
+            # the index-K store and the q quantization / head gate, one launch
+            return dsa_indexer_hip.store_index_k_prenorm_and_q_gate(
+                indexer, forward_batch, layer_id, key, query, gate
+            )
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

@@ -2570,6 +2570,9 @@ class Envs:
     # fp8_ds_mla KV write: quantize each row straight into the cache at its loc
     # (one launch) instead of quantizing into staging rows and scattering them.
     SGLANG_DSA_FUSED_KV_QUANT_STORE = EnvBool(False)
+    # gfx950 NoPE indexer front: the index-K norm + store and the q quantization /
+    # head gate in one launch.
+    SGLANG_DSA_FUSED_INDEXER_FRONT = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
