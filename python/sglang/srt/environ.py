@@ -2651,6 +2651,11 @@ class Envs:
     # DFlash draft grouped conv: kernel projection on the row-major split-K GEMM with its partials summed inside
     # the input conv kernel; the output conv runs inside the next residual add + RMSNorm.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV = EnvBool(True)
+    # The fused conv kernels above also for a group count that is not a power of two
+    # (Kimi-K3.1 draft: 448 groups). Unset follows the AMD master.
+    SGLANG_OPT_ROCM_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
+    )
     # DFlash draft dense GEMMs up to 128 rows: TP4 QKV / MLP down / gate-up on the row-major split-K GEMM where it
     # is tuned, gate/up from 33 rows on hipBLASLt instead of aiter's tuned table.
     SGLANG_ROCM_MUSE_DFLASH_DENSE = EnvBool(True)
