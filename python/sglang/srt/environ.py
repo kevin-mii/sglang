@@ -2141,6 +2141,8 @@ class Envs:
     SGLANG_OPT_CONV_WINDOW_SCATTER_RAW_INDICES = EnvBool(
         SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
     )
+    # The verify's mamba track-slot gather (clamp, index, where) as one launch.
+    SGLANG_OPT_MAMBA_TRACK_GATHER_FUSED = EnvBool(False)
     # Hybrid-SSM PD decode with --disaggregation-decode-enable-radix-cache: the
     # radix tree keeps FULL KV only, since prefill sends each request's final
     # recurrent state and no tree-held state is ever read. Unset: the model's
