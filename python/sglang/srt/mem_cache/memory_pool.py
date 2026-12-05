@@ -58,6 +58,7 @@ from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
+    quantize_k_cache_store,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
@@ -5383,6 +5384,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 fp8_dtype,
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
+            )
+        elif (
+            self.dsa_kv_cache_store_fp8
+            and _is_hip
+            and envs.SGLANG_DSA_FUSED_KV_QUANT_STORE.get()
+            and cache_k_nope.dtype == torch.bfloat16
+        ):
+            # The two launches below as one: each row is quantized into its slot.
+            world = self._write_loc_dcp_span
+            quantize_k_cache_store(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                scale_ue8m0=self.kv_scale_ue8m0,
+                dcp_world_size=world,
+                dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
             )
         elif self.dsa_kv_cache_store_fp8:
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
