@@ -326,7 +326,7 @@ def _quantize_k_cache_fast_kernel(
         tl.store(dst_ptr, data, mask=mask)
 
 
-def quantize_k_cache_store(
+def quantize_k_cache_store_plan(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
     k_nope: torch.Tensor,
@@ -337,14 +337,9 @@ def quantize_k_cache_store(
     reserved_skip_index: int = 0,
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
-) -> None:
-    """``quantize_k_cache_separate`` followed by the two-tensor MLA row scatter,
-    as one launch: each token's fp8_ds_mla row is quantized straight into
-    ``kv_buffer`` at ``loc`` (same math, same bytes, no staging rows).
-
-    Rows whose loc is ``reserved_skip_index`` or another DCP rank's are skipped,
-    as ``set_mla_kv_buffer_kernel`` skips them.
-    """
+):
+    """``(args, constexprs, programs)`` of the one-launch fp8_ds_mla store, for
+    ``_quantize_k_cache_store_kernel`` or another kernel that runs its body."""
     k_nope = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
     if k_rope is None or k_rope.numel() == 0:
         k_rope = k_nope[:, :0]
@@ -356,6 +351,7 @@ def quantize_k_cache_store(
         k_rope = k_rope.contiguous()
     num_tokens, dim_nope = k_nope.shape
     dim_rope = k_rope.shape[1]
+    assert tile_size == 128
     assert dim_nope % tile_size == 0 and dim_rope in (0, 64)
     assert k_rope.shape[0] == num_tokens
     assert k_nope.dtype == torch.bfloat16 and k_rope.dtype == torch.bfloat16
@@ -370,41 +366,74 @@ def quantize_k_cache_store(
         page_size, page_stride, row_stride = paged
     assert kv_buffer.element_size() == 1
     num_tiles = dim_nope // tile_size
-    nope_part_bytes = dim_nope + num_tiles * 4
     # the scale and RoPE views address the row in 4- and 2-byte units
     assert row_stride % 4 == 0 and page_stride % 4 == 0 and dim_nope % 4 == 0
-    buf_q = kv_buffer.view(torch.float8_e4m3fn)
-    buf_s = kv_buffer.view(torch.uint8)
-    if num_tokens == 0:
-        return
-    num_blocks_per_token = num_tiles + triton.cdiv(dim_rope, tile_size)
-    _quantize_k_cache_store_kernel[(num_tokens, num_blocks_per_token)](
-        buf_q,
-        buf_s,
+    blocks = num_tiles + triton.cdiv(dim_rope, tile_size)
+    args = [
+        kv_buffer.view(torch.float8_e4m3fn),
+        kv_buffer.view(torch.uint8),
         k_nope,
         k_rope,
         loc,
         reserved_skip_index,
         k_nope.stride(0),
         k_rope.stride(0),
-        ROW_STRIDE=row_stride,
-        PAGE_SIZE=page_size,
-        PAGE_STRIDE=page_stride,
-        NUM_NOPE_BLOCKS=num_tiles,
-        GROUP_SIZE=tile_size,
-        DIM_NOPE=dim_nope,
-        DIM_ROPE=dim_rope,
-        NOPE_PART_BYTES=nope_part_bytes,
+    ]
+    kw = dict(
+        KV_BLOCKS=blocks,
+        KV_ROW_STRIDE=row_stride,
+        KV_PAGE_SIZE=page_size,
+        KV_PAGE_STRIDE=page_stride,
+        KV_NOPE_BLOCKS=num_tiles,
+        KV_DIM_NOPE=dim_nope,
+        KV_DIM_ROPE=dim_rope,
+        KV_NOPE_PART_BYTES=dim_nope + num_tiles * 4,
+        KV_UE8M0=scale_ue8m0,
+        KV_DCP_RANK=dcp_rank,
+        KV_DCP_WORLD=dcp_world_size,
+    )
+    return args, kw, num_tokens * blocks
+
+
+def quantize_k_cache_store(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_rope: torch.Tensor | None,
+    **kwargs,
+) -> None:
+    """``quantize_k_cache_separate`` followed by the two-tensor MLA row scatter,
+    as one launch: each token's fp8_ds_mla row is quantized straight into
+    ``kv_buffer`` at ``loc`` (same math, same bytes, no staging rows).
+
+    Rows whose loc is ``reserved_skip_index`` or another DCP rank's are skipped,
+    as ``set_mla_kv_buffer_kernel`` skips them.
+    """
+    args, kw, progs = quantize_k_cache_store_plan(
+        kv_buffer, loc, k_nope, k_rope, **kwargs
+    )
+    if progs == 0:
+        return
+    _quantize_k_cache_store_kernel[(progs // kw["KV_BLOCKS"], kw["KV_BLOCKS"])](
+        *args,
+        ROW_STRIDE=kw["KV_ROW_STRIDE"],
+        PAGE_SIZE=kw["KV_PAGE_SIZE"],
+        PAGE_STRIDE=kw["KV_PAGE_STRIDE"],
+        NUM_NOPE_BLOCKS=kw["KV_NOPE_BLOCKS"],
+        GROUP_SIZE=128,
+        DIM_NOPE=kw["KV_DIM_NOPE"],
+        DIM_ROPE=kw["KV_DIM_ROPE"],
+        NOPE_PART_BYTES=kw["KV_NOPE_PART_BYTES"],
         FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
         FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
-        SCALE_UE8M0=scale_ue8m0,
-        DCP_RANK=dcp_rank,
-        DCP_WORLD_SIZE=dcp_world_size,
+        SCALE_UE8M0=kw["KV_UE8M0"],
+        DCP_RANK=kw["KV_DCP_RANK"],
+        DCP_WORLD_SIZE=kw["KV_DCP_WORLD"],
     )
 
 
 @triton.jit
-def _quantize_k_cache_store_kernel(
+def _quantize_k_cache_store_body(
     buf_q_ptr,
     buf_u8_ptr,
     k_nope_ptr,
@@ -413,6 +442,8 @@ def _quantize_k_cache_store_kernel(
     reserved_skip_index,
     k_nope_stride_0,
     k_rope_stride_0,
+    token_id,
+    raw_block_id,
     ROW_STRIDE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGE_STRIDE: tl.constexpr,
@@ -427,9 +458,6 @@ def _quantize_k_cache_store_kernel(
     DCP_RANK: tl.constexpr,
     DCP_WORLD_SIZE: tl.constexpr,
 ):
-    token_id = tl.program_id(0).to(tl.int64)
-    raw_block_id = tl.program_id(1)
-
     loc = tl.load(loc_ptr + token_id).to(tl.int64)
     is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
     if is_valid:
@@ -467,3 +495,37 @@ def _quantize_k_cache_store_kernel(
                 tl.pointer_type(tl.bfloat16)
             )
             tl.store(r_ptr + offs, data, mask=mask)
+
+
+@triton.jit
+def _quantize_k_cache_store_kernel(
+    buf_q_ptr,
+    buf_u8_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    loc_ptr,
+    reserved_skip_index,
+    k_nope_stride_0,
+    k_rope_stride_0,
+    ROW_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    NUM_NOPE_BLOCKS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    DIM_NOPE: tl.constexpr,
+    DIM_ROPE: tl.constexpr,
+    NOPE_PART_BYTES: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+):
+    _quantize_k_cache_store_body(
+        buf_q_ptr, buf_u8_ptr, k_nope_ptr, k_rope_ptr, loc_ptr, reserved_skip_index,
+        k_nope_stride_0, k_rope_stride_0,
+        tl.program_id(0).to(tl.int64), tl.program_id(1),
+        ROW_STRIDE, PAGE_SIZE, PAGE_STRIDE, NUM_NOPE_BLOCKS, GROUP_SIZE, DIM_NOPE,
+        DIM_ROPE, NOPE_PART_BYTES, FP8_MIN, FP8_MAX, SCALE_UE8M0, DCP_RANK,
+        DCP_WORLD_SIZE,
+    )  # fmt: skip

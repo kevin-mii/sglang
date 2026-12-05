@@ -2584,6 +2584,9 @@ class Envs:
     # gfx950 NoPE indexer front: the index-K norm + store and the q quantization /
     # head gate in one launch.
     SGLANG_DSA_FUSED_INDEXER_FRONT = EnvBool(False)
+    # With both flags above: the DSA layer's MLA KV write moves into the indexer
+    # front's launch (decode / verify, NoPE MLA).
+    SGLANG_DSA_FRONT_KV_STORE = EnvBool(False)
     # Kimi K3 MLA under the monokernel: the output gate in the v absorb's epilogue.
     SGLANG_K3_FUSED_ABSORB_GATE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)

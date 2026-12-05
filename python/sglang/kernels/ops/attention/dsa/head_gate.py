@@ -2,6 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+    _quantize_k_cache_store_body,
+)
+
 
 # ROWS is not specialized: one compile serves every decode / verify batch size
 @triton.jit(do_not_specialize=["ROWS"])
@@ -134,6 +138,14 @@ def _indexer_front_kernel(
     eps,
     TOKENS,
     NQ_BLOCKS,
+    KV_Q,
+    KV_U8,
+    KV_NOPE,
+    KV_ROPE,
+    KV_LOC,
+    kv_reserved,
+    kv_nope_stride,
+    kv_rope_stride,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
@@ -143,6 +155,18 @@ def _indexer_front_kernel(
     D: tl.constexpr,
     PAGE: tl.constexpr,
     TOK_STRIDE: tl.constexpr,
+    HAS_KV: tl.constexpr = False,
+    KV_BLOCKS: tl.constexpr = 1,
+    KV_ROW_STRIDE: tl.constexpr = 0,
+    KV_PAGE_SIZE: tl.constexpr = 1,
+    KV_PAGE_STRIDE: tl.constexpr = 0,
+    KV_NOPE_BLOCKS: tl.constexpr = 4,
+    KV_DIM_NOPE: tl.constexpr = 512,
+    KV_DIM_ROPE: tl.constexpr = 0,
+    KV_NOPE_PART_BYTES: tl.constexpr = 528,
+    KV_UE8M0: tl.constexpr = False,
+    KV_DCP_RANK: tl.constexpr = 0,
+    KV_DCP_WORLD: tl.constexpr = 1,
 ):
     # _indexer_q_quant_head_gate_kernel on the first NQ_BLOCKS programs,
     # _index_k_norm_store_kernel (one token each) on the rest; the arithmetic of
@@ -165,6 +189,19 @@ def _indexer_front_kernel(
         ).to(tl.float32)
         gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
         tl.store(W + rows, gate * scale * SOFTMAX_SCALE, rows < ROWS)
+    elif pid >= NQ_BLOCKS + TOKENS:
+        if HAS_KV:
+            # the deferred MLA KV store: _quantize_k_cache_store_kernel's
+            # (token, block) program, flattened
+            j = pid - NQ_BLOCKS - TOKENS
+            _quantize_k_cache_store_body(
+                KV_Q, KV_U8, KV_NOPE, KV_ROPE, KV_LOC, kv_reserved,
+                kv_nope_stride, kv_rope_stride,
+                (j // KV_BLOCKS).to(tl.int64), j % KV_BLOCKS,
+                KV_ROW_STRIDE, KV_PAGE_SIZE, KV_PAGE_STRIDE, KV_NOPE_BLOCKS, 128,
+                KV_DIM_NOPE, KV_DIM_ROPE, KV_NOPE_PART_BYTES, -448.0, 448.0,
+                KV_UE8M0, KV_DCP_RANK, KV_DCP_WORLD,
+            )  # fmt: skip
     else:
         t = pid - NQ_BLOCKS
         slot = tl.load(SLOT + t)
@@ -210,9 +247,11 @@ def indexer_front(
     eps: float,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    mla_kv_store: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``index_k_norm_store`` and ``indexer_q_quant_head_gate`` in one launch;
-    same arguments, same outputs, same cache bytes."""
+    same arguments, same outputs, same cache bytes. ``mla_kv_store`` (the
+    arguments of ``quantize_k_cache_store``) adds that write to the launch."""
     assert query.is_cuda and query.dtype == torch.bfloat16
     assert query.ndim == 3 and query.shape[-1] == 128 and query.is_contiguous()
     tokens, heads, _ = query.shape
@@ -227,7 +266,14 @@ def indexer_front(
     if nq + ktok == 0:
         return q8, weights
     flat = kv_cache.reshape(-1)
-    _indexer_front_kernel[(nq + ktok,)](
+    kv_args, kv_kw, kv_progs = [query] * 5 + [0, 0, 0], {}, 0
+    if mla_kv_store is not None:
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+            quantize_k_cache_store_plan,
+        )
+
+        kv_args, kv_kw, kv_progs = quantize_k_cache_store_plan(**mla_kv_store)
+    _indexer_front_kernel[(nq + ktok + kv_progs,)](
         query,
         gate,
         q8,
@@ -243,6 +289,7 @@ def indexer_front(
         eps,
         ktok,
         nq,
+        *kv_args,
         heads,
         gate.stride(0),
         heads**-0.5,
@@ -252,6 +299,8 @@ def indexer_front(
         D=128,
         PAGE=64,
         TOK_STRIDE=132,
+        HAS_KV=kv_progs > 0,
+        **kv_kw,
         num_stages=0 if scale_fmt is not None else 2,
     )
     return q8, weights

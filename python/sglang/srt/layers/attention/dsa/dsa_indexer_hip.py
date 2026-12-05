@@ -405,6 +405,8 @@ def store_index_k_prenorm_and_q_gate(
             query, gate, indexer.softmax_scale, indexer.scale_fmt
         )
     kn = indexer.k_norm
+    from sglang.srt.mem_cache.memory_pool import take_deferred_dsa_kv_store
+
     return indexer_front(
         query,
         gate,
@@ -416,6 +418,8 @@ def store_index_k_prenorm_and_q_gate(
         kn.variance_epsilon,
         pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype),
         forward_batch.out_cache_loc.contiguous(),
+        # the attention's MLA KV write, when its layer deferred it here
+        mla_kv_store=take_deferred_dsa_kv_store(),
     )
 
 

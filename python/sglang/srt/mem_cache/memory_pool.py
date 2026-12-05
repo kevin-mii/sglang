@@ -2058,6 +2058,36 @@ def layer_window_locs(
     return {getattr(sub_pool, "value", sub_pool): ids}
 
 
+_deferred_dsa_kv_stores: Optional[List[dict]] = None
+
+
+@contextmanager
+def defer_dsa_kv_store():
+    """Inside, the fp8_ds_mla one-launch KV store (SGLANG_DSA_FUSED_KV_QUANT_STORE)
+    is recorded instead of launched; a later kernel may take a record
+    (take_deferred_dsa_kv_store) and write it with its own launch. Records left
+    at exit are launched then, so every store lands before the block ends."""
+    global _deferred_dsa_kv_stores
+    assert _deferred_dsa_kv_stores is None, "defer_dsa_kv_store is not re-entrant"
+    pending: List[dict] = []
+    _deferred_dsa_kv_stores = pending
+    try:
+        yield pending
+    finally:
+        _deferred_dsa_kv_stores = None
+        for store in pending:
+            quantize_k_cache_store(**store)
+        pending.clear()
+
+
+def take_deferred_dsa_kv_store() -> Optional[dict]:
+    """The one deferred DSA KV store, removed from the pending list, or None."""
+    pending = _deferred_dsa_kv_stores
+    if pending is None or len(pending) != 1:
+        return None
+    return pending.pop()
+
+
 def unwrap_write_loc(loc_info):
     """Return ``(loc, window_locs, full_loc)`` from a ``KVWriteLoc`` or a bare loc."""
     if isinstance(loc_info, KVWriteLoc):
@@ -5416,15 +5446,21 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         ):
             # The two launches below as one: each row is quantized into its slot.
             world = self._write_loc_dcp_span
-            quantize_k_cache_store(
-                dst_buffer,
-                loc,
-                cache_k_nope,
-                cache_k_rope,
+            store = dict(
+                kv_buffer=dst_buffer,
+                loc=loc,
+                k_nope=cache_k_nope,
+                k_rope=cache_k_rope,
                 scale_ue8m0=self.kv_scale_ue8m0,
                 dcp_world_size=world,
                 dcp_rank=get_parallel().attn_dcp_rank if world > 1 else 0,
             )
+            if _deferred_dsa_kv_stores is not None:
+                # a later launch (the DSA indexer front) takes it; see
+                # defer_dsa_kv_store
+                _deferred_dsa_kv_stores.append(store)
+            else:
+                quantize_k_cache_store(**store)
         elif self.dsa_kv_cache_store_fp8:
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
