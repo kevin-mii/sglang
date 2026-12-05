@@ -136,6 +136,9 @@ class MlaContextKV:
     ) -> None:
         """Every layer's context-KV rows into the committed prefix of each
         cache_loc_2d row; set_mla_kv_buffer_prefix_valid's masking, built once."""
+        if self._fused_write_ok(pool, cache_loc_2d, commit_lens):
+            self._write_fused(pool, positions, hidden, cache_loc_2d, commit_lens)
+            return
         k_nope, k_pe = self.project_all(positions, hidden)
         offsets = torch.arange(cache_loc_2d.shape[1], device=cache_loc_2d.device)
         loc = KVWriteLoc(
@@ -144,3 +147,67 @@ class MlaContextKV:
         )
         for i, attn in enumerate(self.attns):
             pool.set_mla_kv_buffer(attn.attn_mqa, loc, k_nope[i], k_pe[i])
+
+    def _fused_write_ok(self, pool, cache_loc_2d, commit_lens) -> bool:
+        """Whether one launch can write every layer's rows exactly as the
+        per-layer set_mla_kv_buffer calls would (the fp8 cast-on-write door)."""
+        from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        ok = getattr(self, "_fused_write_static", None)
+        if ok is None:
+            ok = (
+                envs.SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE.get()
+                and isinstance(pool, MLATokenToKVPool)
+                and type(pool).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
+                and type(pool)._write_mla_kv_buffer
+                is MLATokenToKVPool._write_mla_kv_buffer
+                and getattr(pool, "rocm_fp8_cast_on_write", False)
+                and not pool.use_dsa
+                and not pool.dsa_kv_cache_store_fp8
+                and pool._write_loc_dcp_span == 1
+            )
+            if ok:
+                bufs = [
+                    pool.kv_buffer[a.attn_mqa.layer_id - pool.start_layer]
+                    for a in self.attns
+                ]
+                b0 = bufs[0]
+                ok = all(
+                    b.element_size() == 1
+                    and paged_layout(b) is None
+                    and b.stride(0) == b0.stride(0)
+                    and b.shape[-1] >= self.R + self.P
+                    for b in bufs
+                )
+                if ok:
+                    self._buf_ptrs = torch.tensor(
+                        [b.data_ptr() for b in bufs],
+                        dtype=torch.int64,
+                        device=b0.device,
+                    )
+                    self._buf_stride = b0.stride(0)
+            self._fused_write_static = ok
+            if get_parallel().tp_rank == 0:
+                logger.info("DFLASH MLA context KV one-launch write: %s", ok)
+        return (
+            ok
+            and cache_loc_2d.is_contiguous()
+            and commit_lens.dim() == 1
+            and commit_lens.shape[0] == cache_loc_2d.shape[0]
+        )
+
+    def _write_fused(self, pool, positions, hidden, cache_loc_2d, commit_lens):
+        from sglang.kernels.ops.speculative.dflash_mla_ctx import write_ctx_kv_fp8
+
+        n, L, R, P = hidden.shape[0], len(self.attns), self.R, self.P
+        lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        k_nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
+        k_pe = lat[..., R:].contiguous()
+        _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
+        # [n, L, P] read as [L, n, P]: no transpose copy
+        k_pe = k_pe.view(n, L, P).transpose(0, 1)
+        write_ctx_kv_fp8(
+            self._buf_ptrs, self._buf_stride, k_nope, k_pe, cache_loc_2d, commit_lens
+        )

@@ -1286,6 +1286,9 @@ class Envs:
     SGLANG_OPT_ROCM_MLA_FP8_CAST_ON_WRITE = EnvBool(
         SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION.get
     )
+    # DFLASH MLA draft context KV: every layer's fp8 rows, masked to the committed
+    # prefix, in one launch (instead of the mask ops and one write a layer).
+    SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE = EnvBool(False)
     # Apply RoPE inside the ROCm fused MLA decode kernel instead of before it.
     SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION = EnvBool(True)
     # Send Qwen3.8's 512-expert softmax router back to aiter `fused_topk`
