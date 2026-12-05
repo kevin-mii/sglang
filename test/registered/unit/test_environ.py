@@ -179,6 +179,27 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         self.assertEqual(os.environ[new_name], "ABC")
 
 
+AMD_MONO_RUNTIME_CHILDREN = (
+    "SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS",
+    "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
+)
+
+
+class TestAmdMonoRuntimeOptimization(unittest.TestCase):
+    def test_children_follow_the_master_and_explicit_values_win(self):
+        master = envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_OPTIMIZATION
+        for name in AMD_MONO_RUNTIME_CHILDREN:
+            child = getattr(envs, name)
+            with self.subTest(name=name):
+                self.assertIs(child.get(), False)
+                with master.override(True):
+                    self.assertIs(child.get(), True)
+                    with child.override(False):
+                        self.assertIs(child.get(), False)
+                with master.override(False), child.override(True):
+                    self.assertIs(child.get(), True)
+
+
 class TestFreezeEnvReads(unittest.TestCase):
     def test_field_writes_drop_the_memo(self):
         self.addCleanup(setattr, environ_module, "_frozen_reads", None)
