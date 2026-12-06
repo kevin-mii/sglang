@@ -18,10 +18,22 @@ from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     stage_fp4_index_k_rows,
     store_fp4_index_k,
 )
-from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.kernels.ops.attention.dsa.head_gate import (
+    indexer_front,
+    indexer_q_quant_head_gate,
+)
+from sglang.kernels.ops.attention.dsa.index_k_norm_store import index_k_norm_store
+from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.dcp import layout as dcp_layout
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    KVWriteLoc,
+    defer_dsa_kv_store,
+    take_deferred_dsa_kv_store,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -29,7 +41,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 # backend-specific: AITER's preshuffled index-K, paged-MQA logits and NoPE prologue.
-register_amd_ci(est_time=18, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 PAGE, HEADS, HEAD_DIM = 64, 32, 128
 ROWS = 4096
@@ -345,6 +357,154 @@ class TestFp4IndexKHip(CustomTestCase):
             tol = dict(rtol=1e-5, atol=1e-5 * float(ref.abs().max()))
             torch.testing.assert_close(logits[r, :end], ref, **tol)
             torch.testing.assert_close(prefill[r, start : start + end], ref, **tol)
+
+
+def _front_inputs(tokens: int, heads: int, seed: int) -> SimpleNamespace:
+    """Indexer-front and MLA KV-store inputs for ``tokens`` verify rows, as the
+    strided slices the merged projections hand over."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen).bfloat16()
+
+    query = 2 * randn(tokens, heads, HEAD_DIM)
+    query[0, 0] = 0  # the amax floor
+    index_pages = 8
+    # both sides of a page boundary, the last slot, and a padded token
+    slot = torch.tensor([PAGE - 1, PAGE, index_pages * PAGE - 1, -1], device="cuda")
+    others = torch.randperm(index_pages * PAGE, device="cuda", generator=gen)
+    others = others[~torch.isin(others, slot)][: tokens - slot.numel()]
+    slot = torch.cat((slot, others))
+    loc = 1 + torch.randperm(ROWS - 1, device="cuda", generator=gen)[:tokens]
+    loc[-1] = 0  # graph padding: no KV row
+    latent = 3 * randn(tokens, 512 + 64 + 32)
+    return SimpleNamespace(
+        query=query,
+        gate=randn(tokens, heads + 8)[:, :heads],
+        key=randn(tokens, HEAD_DIM + 32)[:, :HEAD_DIM],
+        norm_weight=torch.rand(HEAD_DIM, device="cuda", generator=gen),
+        norm_bias=torch.randn(HEAD_DIM, device="cuda", generator=gen),
+        slot=slot,
+        index_k=torch.randint(
+            0,
+            256,
+            (index_pages, PAGE, HEAD_DIM + 4),
+            dtype=torch.uint8,
+            device="cuda",
+            generator=gen,
+        ),
+        loc=loc,
+        k_nope=latent[:, :512].unsqueeze(1),
+        k_rope=latent[:, 512:576].unsqueeze(1),
+        kv=torch.randint(
+            0, 256, (ROWS, 1, 656), dtype=torch.uint8, device="cuda", generator=gen
+        ),
+    )
+
+
+def _front(inp, scale_fmt, index_k, mla_kv_store=None):
+    return indexer_front(
+        inp.query,
+        inp.gate,
+        HEAD_DIM**-0.5,
+        scale_fmt,
+        inp.key,
+        inp.norm_weight,
+        inp.norm_bias,
+        1e-5,
+        index_k.view(torch.float8_e4m3fn),
+        inp.slot,
+        mla_kv_store=mla_kv_store,
+    )
+
+
+@unittest.skipUnless(dsa_indexer._is_gfx95_supported, "the gfx950 NoPE indexer front")
+class TestIndexerFrontHip(CustomTestCase):
+    def test_one_launch_front_matches_its_separate_kernels(self):
+        """indexer_front's q8, head weights and index-K bytes equal those of
+        indexer_q_quant_head_gate and index_k_norm_store; with a KV store riding
+        the launch, the MLA rows equal quantize_k_cache_separate plus the scatter.
+        The launch is laid out as [q blocks | index-K tokens | KV (token, block)
+        programs]: 37 x 24 q rows leave a partial q block, and a padded token
+        (slot -1, loc 0) writes neither cache."""
+        for scale_fmt, heads, with_kv in (("ue8m0", HEADS, True), (None, 24, False)):
+            with self.subTest(scale_fmt=scale_fmt, heads=heads, with_kv=with_kv):
+                inp = _front_inputs(37, heads, seed=3)
+                want_index_k, got_index_k = inp.index_k, inp.index_k.clone()
+                want_kv, got_kv = inp.kv, inp.kv.clone()
+                want_q8, want_w = indexer_q_quant_head_gate(
+                    inp.query, inp.gate, HEAD_DIM**-0.5, scale_fmt
+                )
+                index_k_norm_store(
+                    inp.key,
+                    inp.norm_weight,
+                    inp.norm_bias,
+                    1e-5,
+                    want_index_k.view(torch.float8_e4m3fn),
+                    inp.slot,
+                )
+                store = None
+                if with_kv:
+                    nope_q, rope_q = quantize_k_cache_separate(
+                        inp.k_nope, inp.k_rope, scale_ue8m0=True
+                    )
+                    set_mla_kv_buffer_triton(want_kv, inp.loc, nope_q, rope_q)
+                    store = dict(
+                        kv_buffer=got_kv,
+                        loc=inp.loc,
+                        k_nope=inp.k_nope,
+                        k_rope=inp.k_rope,
+                        scale_ue8m0=True,
+                    )
+                got_q8, got_w = _front(inp, scale_fmt, got_index_k, store)
+                self.assertTrue(
+                    torch.equal(got_q8.view(torch.uint8), want_q8.view(torch.uint8))
+                )
+                self.assertTrue(
+                    torch.equal(got_w.view(torch.int32), want_w.view(torch.int32))
+                )
+                self.assertTrue(torch.equal(got_index_k, want_index_k))
+                self.assertTrue(torch.equal(got_kv, want_kv))
+
+    @unittest.skipUnless(
+        dsa_indexer._use_aiter_preshuffle, "needs SGLANG_USE_AITER=1 and preshuffle"
+    )
+    def test_deferred_kv_store_lands_once_at_its_taker_or_at_exit(self):
+        """With SGLANG_DSA_FUSED_KV_QUANT_STORE the pool's MLA write is the
+        unfused write's bytes whether it launches at once, is deferred and left
+        for the block's exit, or is taken by the indexer front; a deferred write
+        touches nothing before then, and a taken one is not launched again."""
+        inp = _front_inputs(37, HEADS, seed=4)
+        layer = SimpleNamespace(layer_id=0)
+
+        def write(pool):
+            pool.set_mla_kv_buffer(
+                layer, KVWriteLoc(inp.loc, physical=True), inp.k_nope, inp.k_rope
+            )
+            return pool.kv_buffer[0]
+
+        with published_topology():
+            want = write(_make_pool()).clone()
+            self.assertTrue(want.any(), "no MLA row was stored")
+            with envs.SGLANG_DSA_FUSED_KV_QUANT_STORE.override(True):
+                self.assertTrue(torch.equal(write(_make_pool()), want))
+
+                with defer_dsa_kv_store() as pending:
+                    left = write(_make_pool())
+                    self.assertEqual(len(pending), 1)
+                    self.assertFalse(left.any(), "a deferred store wrote early")
+                self.assertTrue(torch.equal(left, want))
+
+                with defer_dsa_kv_store() as pending:
+                    taken = write(_make_pool())
+                    store = take_deferred_dsa_kv_store()
+                    self.assertEqual(len(pending), 0)
+                    self.assertIsNone(take_deferred_dsa_kv_store())
+                    _front(inp, "ue8m0", inp.index_k, store)
+                    self.assertTrue(torch.equal(taken, want))
+                    # exit must not launch the taken store again
+                    taken.zero_()
+                self.assertFalse(taken.any(), "a taken store was launched again")
 
 
 if __name__ == "__main__":
