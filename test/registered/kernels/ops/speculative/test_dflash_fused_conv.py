@@ -12,6 +12,7 @@ from sglang.srt.models.dflash import _grouped_conv
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: only the ROCm gfx95x DFLASH draft calls the fused grouped conv kernels.
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 GROUP_SIZE, TAPS, BLOCK_SIZE, EPS = 16, 2, 8, 1e-5
