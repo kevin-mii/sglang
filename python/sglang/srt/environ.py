@@ -2587,8 +2587,6 @@ class Envs:
     # With both flags above: the DSA layer's MLA KV write moves into the indexer
     # front's launch (decode / verify, NoPE MLA).
     SGLANG_DSA_FRONT_KV_STORE = EnvBool(False)
-    # Kimi K3 MLA under the monokernel: the output gate in the v absorb's epilogue.
-    SGLANG_K3_FUSED_ABSORB_GATE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
@@ -2850,6 +2848,8 @@ class Envs:
     SGLANG_K3_SHARDED_MOE = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
+    # Kimi K3 MLA under the monokernel: the output gate in the v absorb's epilogue.
+    SGLANG_K3_FUSED_ABSORB_GATE = EnvBool(False)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
