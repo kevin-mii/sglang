@@ -27,7 +27,10 @@ import torch
 
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
+    gather_mamba_track_indices,
 )
+from sglang.srt.environ import envs
+from sglang.srt.managers.schedule_batch import _gather_mamba_track_indices
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -260,6 +263,32 @@ class TestFusedReplayStateIndices(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out_ref, out_fused))
         self.assertTrue(torch.equal(req_ref, req_fused))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (triton kernel)")
+class TestGatherMambaTrackIndices(CustomTestCase):
+    def test_matches_unfused_gather(self):
+        """The one-launch gather returns what the scheduler's clamp, index and
+        where return: a negative track position gives slot 0 and reads nothing,
+        and a mapping that is a column slice of a wider table is addressed by its
+        row stride. 5 and 100 rows leave masked lanes in the block; 16 fills it."""
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        for dtype, n in ((torch.int32, 5), (torch.int64, 16), (torch.int32, 100)):
+            with self.subTest(dtype=dtype, n=n):
+                table = torch.randint(
+                    1, 1000, (300, 6), dtype=dtype, device="cuda", generator=gen
+                )
+                mapping = table[:, 1:5]
+                req = torch.randperm(300, device="cuda", generator=gen)[:n]
+                pos = torch.randint(-1, 4, (n,), device="cuda", generator=gen)
+                # the last request's last slot, and a row with no track position
+                req[0], pos[0] = 299, 3
+                pos[n - 1] = -1
+                with envs.SGLANG_OPT_MAMBA_TRACK_GATHER_FUSED.override(False):
+                    want = _gather_mamba_track_indices(mapping, req, pos)
+                got = gather_mamba_track_indices(mapping, req, pos)
+                self.assertEqual(got.dtype, want.dtype)
+                self.assertTrue(torch.equal(got, want), f"{got=} {want=}")
 
 
 if __name__ == "__main__":
