@@ -5,17 +5,24 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    _set_mla_kv_buffer_impl,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
+from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
     can_use_set_mla_kv_buffer,
     set_mla_kv_buffer,
 )
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+    quantize_k_cache_separate,
+    quantize_k_cache_store,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -445,6 +452,115 @@ def test_can_use_set_mla_kv_buffer():
     assert can_use_set_mla_kv_buffer(1024, 128)  # bf16 (512,64)
     assert can_use_set_mla_kv_buffer(528, 128)  # fp8 byte layout
     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
+
+
+def _latent_rows(n, rope_dim, seed):
+    """k_nope / k_rope as the strided [n, 1, d] slices of one latent GEMM output."""
+    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+    latent = 3 * torch.randn(n, 512 + rope_dim + 32, device=DEVICE, generator=gen)
+    latent = latent.bfloat16()
+    latent[1, :128] = 0  # an all-zero tile: the scale floor
+    return latent[:, :512].unsqueeze(1), latent[:, 512 : 512 + rope_dim].unsqueeze(1)
+
+
+# The pool takes the one-launch store on ROCm only (MLATokenToKVPool._write_mla_kv_buffer).
+@pytest.mark.skipif(torch.version.hip is None, reason="ROCm only")
+class TestQuantizeKCacheStore(CustomTestCase):
+    def test_dcp_sharded_rows_match_quantize_then_scatter(self):
+        """Each rank's buffer is byte-identical to quantize_k_cache_separate
+        followed by the DCP-sharded scatter: a widened loc is written by rank
+        loc % world at row loc // world, and loc 0 (graph padding) by nobody.
+        Rank 5 owns loc 5, which is row 0; rank 0 owns the reserved loc 0."""
+        world, rows, n = 8, 512, 37
+        gen = torch.Generator(device=DEVICE).manual_seed(0)
+        # every residue's first slot and the last widened slot, random slots,
+        # then three graph-padding rows
+        edge = torch.arange(1, world + 1, device=DEVICE)
+        edge = torch.cat((edge, edge.new_tensor([rows * world - 1])))
+        rand = torch.randperm(rows * world, device=DEVICE, generator=gen)
+        rand = rand[(rand != 0) & ~torch.isin(rand, edge)][: n - edge.numel()]
+        loc = torch.cat((edge, rand, rand.new_zeros(3)))
+        for rope_dim, ue8m0, rank in ((64, True, 0), (64, False, 5), (0, True, 7)):
+            with self.subTest(rope_dim=rope_dim, ue8m0=ue8m0, rank=rank):
+                k_nope, k_rope = _latent_rows(n + 3, rope_dim, seed=rank)
+                want = torch.randint(
+                    0,
+                    256,
+                    (rows, 1, 528 + 2 * rope_dim),
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                    generator=gen,
+                )
+                before = want.clone()
+                got = want.clone()
+                nope_q, rope_q = quantize_k_cache_separate(
+                    k_nope, k_rope, scale_ue8m0=ue8m0
+                )
+                if rope_dim:
+                    _set_mla_kv_buffer_impl(
+                        want,
+                        loc,
+                        nope_q,
+                        rope_q,
+                        reserved_skip_index=0,
+                        dcp_world_size=world,
+                        dcp_rank=rank,
+                    )
+                else:
+                    # the no-RoPE scatter kernel has no owner rule; apply it here
+                    owned = (loc % world == rank) & (loc != 0)
+                    want[loc[owned] // world, 0] = nope_q.reshape(n + 3, -1)[owned]
+                quantize_k_cache_store(
+                    got,
+                    loc,
+                    k_nope,
+                    k_rope,
+                    scale_ue8m0=ue8m0,
+                    dcp_world_size=world,
+                    dcp_rank=rank,
+                )
+                self.assertFalse(
+                    torch.equal(want, before), "the reference stored nothing"
+                )
+                self.assertTrue(torch.equal(got, want))
+
+    def test_paged_rows_match_flat_rows(self):
+        """On a buffer whose 64-row pages lie a page entry apart, token t's row
+        goes to page t // 64, row t % 64, with the bytes a flat buffer gets, and
+        the bytes between pages are not touched."""
+        pages, page_size, row = 3, 64, 656
+        page_stride = page_size * row + 1024
+        gen = torch.Generator(device=DEVICE).manual_seed(1)
+        backing = torch.randint(
+            0,
+            256,
+            (pages * page_stride,),
+            dtype=torch.uint8,
+            device=DEVICE,
+            generator=gen,
+        )
+        want_backing = backing.clone()
+
+        def paged(storage):
+            return storage.as_strided(
+                (pages, page_size, 1, row), (page_stride, row, row, 1)
+            )
+
+        self.assertEqual(paged_layout(paged(backing)), (page_size, page_stride, row))
+        # both sides of each page boundary, the last row, and a skipped padding row
+        loc = torch.tensor(
+            [63, 64, 65, 127, 128, 1, pages * page_size - 1, 0, 90],
+            dtype=torch.int64,
+            device=DEVICE,
+        )
+        k_nope, k_rope = _latent_rows(loc.numel(), 64, seed=2)
+        flat = paged(backing).reshape(pages * page_size, 1, row).clone()
+        nope_q, rope_q = quantize_k_cache_separate(k_nope, k_rope, scale_ue8m0=True)
+        set_mla_kv_buffer_triton(flat, loc, nope_q, rope_q)
+        paged(want_backing).copy_(flat.view(pages, page_size, 1, row))
+
+        quantize_k_cache_store(paged(backing), loc, k_nope, k_rope, scale_ue8m0=True)
+        self.assertTrue(torch.equal(backing, want_backing))
 
 
 if __name__ == "__main__":
