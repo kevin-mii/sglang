@@ -56,6 +56,8 @@ class MlaContextKV:
             [a.kv_a_layernorm.weight for a in attns]
         ).contiguous()
         self.rotary_emb = a0.rotary_emb
+        # None until the first write decides it for this worker's pool
+        self._fused_write_static: Optional[bool] = None
 
     @classmethod
     def for_worker(cls, worker) -> Optional["MlaContextKV"]:
@@ -155,7 +157,7 @@ class MlaContextKV:
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 
-        ok = getattr(self, "_fused_write_static", None)
+        ok = self._fused_write_static
         if ok is None:
             ok = (
                 envs.SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE.get()
@@ -163,7 +165,7 @@ class MlaContextKV:
                 and type(pool).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
                 and type(pool)._write_mla_kv_buffer
                 is MLATokenToKVPool._write_mla_kv_buffer
-                and getattr(pool, "rocm_fp8_cast_on_write", False)
+                and pool.rocm_fp8_cast_on_write
                 and not pool.use_dsa
                 and not pool.dsa_kv_cache_store_fp8
                 and pool._write_loc_dcp_span == 1
