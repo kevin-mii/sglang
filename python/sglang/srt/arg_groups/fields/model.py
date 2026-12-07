@@ -91,6 +91,9 @@ class Model(msgspec.Struct):
             '"safetensors" will load the weights in the safetensors format. '
             '"instanttensor" will load Safetensors weights using '
             "InstantTensor's high-performance distributed loader. "
+            '"parallel_safetensors" reads 1/N of every Safetensors file per GPU '
+            "with parallel O_DIRECT reads and all-gathers it over the GPUs "
+            "(single node). "
             '"npcache" will load the weights in pytorch format and store '
             "a numpy cache to speed up the loading. "
             '"dummy" will initialize the weights with random values, '

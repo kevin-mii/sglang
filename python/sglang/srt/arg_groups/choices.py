@@ -10,6 +10,7 @@ LOAD_FORMAT_CHOICES = [
     "pt",
     "safetensors",
     "instanttensor",
+    "parallel_safetensors",
     "npcache",
     "dummy",
     "sharded_state",

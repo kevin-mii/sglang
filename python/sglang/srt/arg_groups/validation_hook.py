@@ -560,6 +560,17 @@ def check_server_args(server_args: Any):
             "InstantTensor requires a CUDA-compatible device (including CUDA and ROCm); "
             f"got {cfg.device!r}."
         )
+    if cfg.load_format == "parallel_safetensors":
+        if cfg.device != "cuda":
+            raise ValueError(
+                "parallel_safetensors requires a CUDA-compatible device (including "
+                f"CUDA and ROCm); got {cfg.device!r}."
+            )
+        if cfg.nnodes > 1:
+            raise ValueError(
+                "parallel_safetensors shares reads over one node's GPUs; with "
+                f"--nnodes {cfg.nnodes} use --load-format safetensors."
+            )
 
     # Mooncake's custom memory pools (NVLINK, BAREX, INTRA_NODE_NVLINK) use CUDA
     # allocators, which XPU lacks; MUSA and Ascend NPU have their own paths.

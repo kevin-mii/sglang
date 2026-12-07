@@ -30,6 +30,7 @@ class LoadFormat(str, enum.Enum):
     PT = "pt"
     SAFETENSORS = "safetensors"
     INSTANTTENSOR = "instanttensor"
+    PARALLEL_SAFETENSORS = "parallel_safetensors"
     NPCACHE = "npcache"
     DUMMY = "dummy"
     SHARDED_STATE = "sharded_state"
@@ -64,6 +65,8 @@ class LoadConfig:
         "safetensors" will load the weights in the safetensors format.
         "instanttensor" will load Safetensors weights using InstantTensor's
             high-performance distributed loader.
+        "parallel_safetensors" reads 1/N of every Safetensors file per rank
+            with parallel O_DIRECT reads and all-gathers it over the GPUs.
         "npcache" will load the weights in pytorch format and store
             a numpy cache to speed up the loading.
         "dummy" will initialize the weights with random values, which is

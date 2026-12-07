@@ -52,6 +52,7 @@ _REOPENABLE_LOAD_FORMATS = (
     LoadFormat.SAFETENSORS,
     LoadFormat.FASTSAFETENSORS,
     LoadFormat.INSTANTTENSOR,
+    LoadFormat.PARALLEL_SAFETENSORS,
     LoadFormat.MISTRAL,
     LoadFormat.PT,
     LoadFormat.NPCACHE,

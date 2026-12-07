@@ -35,6 +35,7 @@ from typing import (
     Optional,
     Tuple,
     cast,
+    get_args,
 )
 
 import huggingface_hub
@@ -44,6 +45,11 @@ import torch
 from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
+)
+from sglang.srt.model_loader.parallel_safetensors import (
+    DEFAULT_NUM_THREADS,
+    DirectIoMode,
+    parallel_safetensors_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
@@ -439,6 +445,13 @@ def _validate_default_loader_extra_config(
     ):
         # Only the buffered multithreaded safetensors iterator honors it.
         allowed_keys.add("max_inflight_bytes")
+    if load_format == LoadFormat.PARALLEL_SAFETENSORS:
+        allowed_keys.add("direct_io")
+        if extra_config.get("direct_io", "auto") not in get_args(DirectIoMode):
+            raise ValueError(
+                "direct_io in --model-loader-extra-config must be one of "
+                f"{get_args(DirectIoMode)}, got {extra_config['direct_io']!r}"
+            )
     if load_format == LoadFormat.FASTSAFETENSORS:
         allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
@@ -586,6 +599,7 @@ class DefaultModelLoader(BaseModelLoader):
             LoadFormat.SAFETENSORS,
             LoadFormat.FASTSAFETENSORS,
             LoadFormat.INSTANTTENSOR,
+            LoadFormat.PARALLEL_SAFETENSORS,
         ):
             use_safetensors = True
             allow_patterns = ["*.safetensors"]
@@ -735,6 +749,13 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
                 extra_config=extra_config,
                 load_group=self.load_config.load_group,
+            )
+        elif self.load_config.load_format == LoadFormat.PARALLEL_SAFETENSORS:
+            weights_iterator = parallel_safetensors_weights_iterator(
+                hf_weights_files,
+                load_group=self.load_config.load_group,
+                num_threads=extra_config.get("num_threads", DEFAULT_NUM_THREADS),
+                direct_io=extra_config.get("direct_io", "auto"),
             )
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
