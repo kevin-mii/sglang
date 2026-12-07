@@ -1443,32 +1443,37 @@ def instanttensor_weights_iterator(
         kwargs["backend"] = [available[name] for name in names]
 
     distributed = torch.distributed.is_initialized()
-    if load_group is _DEFAULT_LOAD_GROUP:
-        load_group = get_parallel().world_group if distributed else None
-    process_group = (
-        load_group.device_group
-        if load_group is not None and load_group.world_size > 1
-        else None
-    )
-    # InstantTensor all-gathers over the group's NCCL communicator. Nothing else uses
-    # the world device group's communicator, so the first collective would create it
-    # just for loading, and its buffers (0.5-2 GB per GPU; more with NVLS) would stay
-    # resident and shrink the KV cache. Load over a temporary communicator instead and
-    # destroy it afterwards. new_group must be called by every rank, so only do this
-    # when loading over the world group (the default).
-    load_comm_group = None
-    if process_group is not None and load_group is get_parallel().world_group:
-        load_comm_group = torch.distributed.new_group(backend="nccl")
-        process_group = load_comm_group
-
-    try:
+    with loading_device_group(load_group) as process_group:
         yield from _instanttensor_tensors(
             instanttensor, hf_weights_files, kwargs, process_group, distributed
         )
-    finally:
-        if load_comm_group is not None:
+
+
+@contextlib.contextmanager
+def loading_device_group(
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> Generator[Optional[torch.distributed.ProcessGroup], None, None]:
+    """The device group a collective weight loader gathers over, or None alone."""
+    if load_group is _DEFAULT_LOAD_GROUP:
+        load_group = (
+            get_parallel().world_group if torch.distributed.is_initialized() else None
+        )
+    if load_group is None or load_group.world_size == 1:
+        yield None
+    elif load_group is get_parallel().world_group:
+        # Nothing else uses the world device group's communicator, so the first
+        # collective would create it just for loading, and its buffers (0.5-2 GB per
+        # GPU; more with NVLS) would stay resident and shrink the KV cache. Load over a
+        # temporary communicator instead; new_group must be called by every rank, so
+        # only do this when loading over the world group (the default).
+        load_comm_group = torch.distributed.new_group(backend="nccl")
+        try:
+            yield load_comm_group
+        finally:
             torch.cuda.current_stream().synchronize()
             torch.distributed.destroy_process_group(load_comm_group)
+    else:
+        yield load_group.device_group
 
 
 def _instanttensor_tensors(
