@@ -4,6 +4,7 @@ import os
 import re
 import unittest
 import warnings
+from unittest import mock
 
 import sglang.srt.environ as environ_module
 from sglang.srt.environ import (
@@ -11,6 +12,7 @@ from sglang.srt.environ import (
     _DeprecatedEnv,
     envs,
     freeze_env_reads,
+    redirect_third_party_caches,
     validate_env_values,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -194,6 +196,27 @@ class TestFreezeEnvReads(unittest.TestCase):
             self.assertIs(field.get(), True)
             field.clear()
             self.assertIs(field.get(), field.default)
+
+
+class TestRedirectThirdPartyCaches(unittest.TestCase):
+    def test_amd_kernel_caches_follow_sglang_cache_dir(self):
+        """A container that persists only SGLANG_CACHE_DIR must keep the ROCm
+        caches, and must not repoint AITER_JIT_DIR away from its prebuilt modules."""
+        amd_cache_dirs = {
+            "AMD_COMGR_CACHE_DIR": "comgr",
+            "FLYDSL_RUNTIME_CACHE_DIR": os.path.join("flydsl", "cache"),
+            "FLYDSL_AUTOTUNE_CACHE_DIR": os.path.join("flydsl", "autotune"),
+        }
+        cleared = {key: "" for key in [*amd_cache_dirs, "AITER_JIT_DIR"]}
+        with mock.patch.dict(os.environ, cleared), envs.SGLANG_CACHE_DIR.override(
+            "/cache-root"
+        ):
+            for key in cleared:
+                del os.environ[key]
+            redirect_third_party_caches()
+            for key, subdir in amd_cache_dirs.items():
+                self.assertEqual(os.environ[key], os.path.join("/cache-root", subdir))
+            self.assertNotIn("AITER_JIT_DIR", os.environ)
 
 
 if __name__ == "__main__":

@@ -3058,6 +3058,12 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # FlashInfer appends ".cache/flashinfer" to this base itself, so this
         # is the base dir rather than the final cache dir.
         "FLASHINFER_WORKSPACE_BASE": base,
+        # ROCm code-object cache of the HIP runtime, the AMD analog of CUDA_CACHE_PATH.
+        "AMD_COMGR_CACHE_DIR": os.path.join(base, "comgr"),
+        "FLYDSL_RUNTIME_CACHE_DIR": os.path.join(base, "flydsl", "cache"),
+        "FLYDSL_AUTOTUNE_CACHE_DIR": os.path.join(base, "flydsl", "autotune"),
+        # AITER_JIT_DIR is left alone: it replaces the directory holding AITER's
+        # prebuilt modules, so pointing it at an empty cache rebuilds every one.
     }
 
 
@@ -3072,6 +3078,7 @@ def redirect_third_party_caches():
     - Inductor made its first ``cache_dir()`` call. That call setdefaults
       TORCHINDUCTOR_CACHE_DIR itself.
     - Humming resolved its cache or temporary directory for the first time.
+    - The HIP runtime loaded comgr, which reads AMD_COMGR_CACHE_DIR once.
     """
     for key, value in third_party_cache_defaults().items():
         os.environ.setdefault(key, value)
