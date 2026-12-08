@@ -1,0 +1,312 @@
+diff --git a/python/sglang/cli/main.py b/python/sglang/cli/main.py
+index fa20bd635c..6c96bd3bd2 100644
+--- a/python/sglang/cli/main.py
++++ b/python/sglang/cli/main.py
+@@ -44,6 +44,12 @@ def main():
+ 
+     args, extra_argv = parser.parse_known_args()
+ 
++    if args.subcommand in ("serve", "generate"):
++        # PROTOTYPE (#10): start diffusion workers before the heavy imports below
++        from sglang.multimodal_gen.runtime import worker_prestart
++
++        worker_prestart.prestart(extra_argv)
++
+     if args.subcommand == "serve":
+         from sglang.cli.serve import serve
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/launch_server.py b/python/sglang/multimodal_gen/runtime/launch_server.py
+index 08ba24f190..432748ced0 100644
+--- a/python/sglang/multimodal_gen/runtime/launch_server.py
++++ b/python/sglang/multimodal_gen/runtime/launch_server.py
+@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
+ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+     resolve_sampling_params_cls,
+ )
++from sglang.multimodal_gen.runtime.loader import weight_prefetch
+ from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+     SchedulerProcessSpec,
+     ServerArgsPayload,
+@@ -176,13 +177,22 @@ def _start_scheduler_processes(
+                     writer,
+                     (ulysses_peer_devices or {}).get(local_rank, ()),
+                 )
+-                process = context.Process(
+-                    target=bootstrap_scheduler_process,
+-                    args=(spec,),
+-                    name=f"{name_prefix}{rank}",
+-                    daemon=True,
+-                )
+-                process.start()
++                from sglang.multimodal_gen.runtime import worker_prestart
++
++                taken = worker_prestart.take(f"{name_prefix}{rank}")
++                if taken is not None:
++                    # PROTOTYPE (#10): hand the spec to a worker that already imported
++                    process, spec_pipe = taken
++                    spec_pipe.send((spec, dict(os.environ)))
++                    spec_pipe.close()
++                else:
++                    process = context.Process(
++                        target=bootstrap_scheduler_process,
++                        args=(spec,),
++                        name=f"{name_prefix}{rank}",
++                        daemon=True,
++                    )
++                    process.start()
+                 processes.append(process)
+                 writer.close()
+                 pending[reader] = process
+@@ -220,6 +230,49 @@ def _start_scheduler_processes(
+     return processes
+ 
+ 
++def _log_weight_prefetch_done(bytes_read: int, seconds: float) -> None:
++    logger.info(
++        "[server-load] weight prefetch done: %.1f GB in %.1f s (%.1f GB/s)",
++        bytes_read / 1e9,
++        seconds,
++        bytes_read / 1e9 / max(seconds, 1e-9),
++    )
++
++
++def _start_weight_prefetch(server_args: ServerArgs) -> None:
++    """Warm the page cache with the pipeline's weights while the workers start."""
++    if not server_args.weight_loader_prefetch_checkpoints:
++        return
++    overrides = {**server_args.component_paths, **server_args.component_weights_paths}
++    if server_args.transformer_weights_path is not None:
++        overrides["transformer"] = server_args.transformer_weights_path
++    try:
++        files = weight_prefetch.pipeline_weight_files(
++            server_args.model_path,
++            revision=server_args.revision,
++            model_subfolder=server_args.model_subfolder,
++            model_variant=server_args.model_variant,
++            component_overrides=overrides,
++        )
++        planned_bytes = weight_prefetch.start_weight_prefetch(
++            files, on_done=_log_weight_prefetch_done
++        )
++    except (OSError, ValueError) as exc:
++        logger.warning("Skipping optional weight prefetch: %s", exc)
++        return
++    if planned_bytes:
++        logger.info(
++            "[server-load] weight prefetch: %d files, %.1f GB",
++            len(files),
++            planned_bytes / 1e9,
++        )
++    else:
++        logger.info(
++            "[server-load] weight prefetch skipped: no local safetensors weights "
++            "to read, or they exceed the host memory headroom"
++        )
++
++
+ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
+     """
+     Args:
+@@ -243,6 +296,7 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
+     local_num_gpus = num_gpus // nnodes
+     rank_offset = node_rank * local_num_gpus
+     server_args_payload = ServerArgsPayload.capture(server_args)
++    _start_weight_prefetch(server_args)
+     processes = _start_scheduler_processes(
+         server_args_payload,
+         [
+diff --git a/python/sglang/multimodal_gen/runtime/loader/component_loaders/text_encoder_loader.py b/python/sglang/multimodal_gen/runtime/loader/component_loaders/text_encoder_loader.py
+index f08e573160..569c1f0718 100644
+--- a/python/sglang/multimodal_gen/runtime/loader/component_loaders/text_encoder_loader.py
++++ b/python/sglang/multimodal_gen/runtime/loader/component_loaders/text_encoder_loader.py
+@@ -572,6 +572,25 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
+                 ".comfy_quant"
+             ) and model.should_materialize_checkpoint_weight(name)
+ 
++        if not to_cpu:
++            # PROTOTYPE (#12): direct-GPU text encoder through the parallel reader
++            from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
++                stage_safetensors_on_gpu,
++            )
++            from sglang.multimodal_gen.runtime.loader.weight_utils import (
++                _list_safetensors_files,
++            )
++
++            files = _list_safetensors_files(
++                model_path,
++                index_file=SAFE_WEIGHTS_INDEX_NAME,
++                key_filter=include_checkpoint_weight,
++            )
++            if files:
++                for name, tensor in stage_safetensors_on_gpu(files, None):
++                    if include_checkpoint_weight(name):
++                        yield name, tensor
++                return
+         yield from checkpoint_weights_iterator(
+             model_path,
+             to_cpu=to_cpu,
+@@ -823,7 +842,11 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
+                 checkpoint_weights = self._get_all_weights(
+                     model,
+                     model_path,
+-                    to_cpu=True,
++                    to_cpu=not (
++                        os.environ.get("SGLANG_DIFFUSION_TE_DIRECT_GPU", "0") == "1"
++                        and not component_starts_on_cpu
++                        and quant_config is None
++                    ),
+                 )
+             if isinstance(quant_config, QuantoInt8Config):
+                 checkpoint_weights = normalize_quanto_int8_weights(checkpoint_weights)
+diff --git a/python/sglang/multimodal_gen/runtime/loader/weight_utils.py b/python/sglang/multimodal_gen/runtime/loader/weight_utils.py
+index ebaa2f56af..656b0351e5 100644
+--- a/python/sglang/multimodal_gen/runtime/loader/weight_utils.py
++++ b/python/sglang/multimodal_gen/runtime/loader/weight_utils.py
+@@ -247,6 +247,24 @@ def safetensors_weights_iterator(
+     backend = select_weight_reader(
+         requested=requested, needs_key_filter=key_filter is not None
+     )
++    if not to_cpu and os.environ.get("SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", "0") == "1":
++        # PROTOTYPE (study): moonrise parallel_safetensors reader (d7320c7467) for device-bound loads
++        from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
++            ParallelSafetensorsReader,
++        )
++
++        backend = ParallelSafetensorsReader()
++        if key_filter is not None:
++            inner, key_filter_fn = backend, key_filter
++
++            class _Filtered:
++                def iter_weights(self, files, **kw):
++                    kw.pop("key_filter", None)
++                    for n, t in inner.iter_weights(files, **kw):
++                        if key_filter_fn(n):
++                            yield n, t
++
++            backend = _Filtered()
+ 
+     # validation must not modify checkpoints or shared cache blobs
+     unreadable_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
+diff --git a/python/sglang/multimodal_gen/runtime/worker_prestart.py b/python/sglang/multimodal_gen/runtime/worker_prestart.py
+new file mode 100644
+index 0000000000..1e929d589f
+--- /dev/null
++++ b/python/sglang/multimodal_gen/runtime/worker_prestart.py
+@@ -0,0 +1,117 @@
++# SPDX-License-Identifier: Apache-2.0
++"""PROTOTYPE (startup study, Creatify proposal #10): start diffusion workers first.
++
++On main the launcher imports the diffusion runtime (~14 s with bytecode, ~28 s
++without) to resolve server arguments, and only then spawns the worker, which
++imports the same runtime again. Here the CLI spawns the workers before it
++imports anything heavy; each one initializes the platform, applies plugin hooks
++and imports the worker runtime while the launcher resolves arguments, then
++waits for its SchedulerProcessSpec and the launcher's environment.
++
++Enable with SGLANG_DIFFUSION_WORKER_PRESTART=1. Single node only. This module
++must stay cheap to import: the CLI imports it before anything else.
++"""
++
++from __future__ import annotations
++
++import multiprocessing as mp
++import os
++import sys
++
++_prestarted: list[tuple[mp.Process, object]] = []
++
++
++def enabled() -> bool:
++    return os.environ.get("SGLANG_DIFFUSION_WORKER_PRESTART", "0") == "1"
++
++
++def _num_gpus_from_argv(argv: list[str]) -> int:
++    for i, arg in enumerate(argv):
++        if arg == "--num-gpus" and i + 1 < len(argv):
++            return int(argv[i + 1])
++        if arg.startswith("--num-gpus="):
++            return int(arg.split("=", 1)[1])
++    return 1
++
++
++def prestart(argv: list[str]) -> None:
++    """Spawn one waiting worker per local GPU. Call before heavy imports."""
++    if not enabled() or _prestarted:
++        return
++    if any(a.startswith("--nnodes") for a in argv):
++        return
++    context = mp.get_context("spawn")
++    for index in range(_num_gpus_from_argv(argv)):
++        reader, writer = context.Pipe(duplex=False)
++        process = context.Process(
++            target=_prestarted_main,
++            args=(reader,),
++            name=f"prestarted-worker-{index}",
++            daemon=True,
++        )
++        process.start()
++        reader.close()
++        _prestarted.append((process, writer))
++
++
++def take(name: str) -> tuple[mp.Process, object] | None:
++    """A prestarted worker and the pipe to hand it its spec, if any are left."""
++    if not _prestarted:
++        return None
++    process, writer = _prestarted.pop(0)
++    process.name = name
++    return process, writer
++
++
++def release_unused() -> None:
++    """Close the pipes of workers nobody claimed; they exit on EOF."""
++    while _prestarted:
++        process, writer = _prestarted.pop()
++        writer.close()
++
++
++def _prestarted_main(reader) -> None:
++    from sglang.multimodal_gen.runtime.utils.process import (
++        defer_full_gc_for_imports,
++        hold_nvml,
++        kill_itself_when_parent_died,
++        use_thread_lock_for_tqdm,
++    )
++
++    kill_itself_when_parent_died()
++    use_thread_lock_for_tqdm()
++    hold_nvml()
++    with defer_full_gc_for_imports():
++        from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
++
++        initialize_current_platform()
++        from sglang.multimodal_gen.runtime.platforms.plugins import (
++            apply_plugin_hooks,
++            load_plugins,
++        )
++
++        load_plugins()
++        apply_plugin_hooks()
++        # the heavy part: everything a scheduler process imports
++        from sglang.multimodal_gen.runtime.managers import gpu_worker  # noqa: F401
++        from sglang.multimodal_gen.runtime.managers import worker_bootstrap
++
++    try:
++        spec, environ = reader.recv()
++    except EOFError:
++        sys.exit(0)  # the launcher did not need this worker
++    reader.close()
++    for key in set(os.environ) - set(environ):
++        del os.environ[key]
++    os.environ.update(environ)
++
++    worker_bootstrap._enable_peer_access_early(spec.local_rank, spec.ulysses_peer_devices)
++    with defer_full_gc_for_imports():
++        server_args = spec.server_args.materialize()
++        from sglang.multimodal_gen.runtime.managers import gpu_worker  # noqa: F811
++    gpu_worker.run_scheduler_process(
++        local_rank=spec.local_rank,
++        rank=spec.rank,
++        server_args=server_args,
++        pipe_writer=spec.pipe_writer,
++    )
