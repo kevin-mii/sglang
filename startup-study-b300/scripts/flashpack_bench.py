@@ -56,10 +56,13 @@ COMPONENTS = {
 
 def convert():
     for name, (cls, dtype) in COMPONENTS.items():
+        if os.path.exists(os.path.join(OUT, "st", name, "config.json")):
+            continue
         t = time.perf_counter()
         m = cls.from_pretrained(os.path.join(SRC, name), torch_dtype=dtype).to(dtype)
         t_load = time.perf_counter() - t
         t = time.perf_counter()
+        os.makedirs(os.path.join(OUT, "fp", name), exist_ok=True)
         m.save_pretrained_flashpack(os.path.join(OUT, "fp", name))
         t_fp = time.perf_counter() - t
         t = time.perf_counter()
