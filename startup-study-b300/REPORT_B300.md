@@ -16,6 +16,7 @@ NVIDIA counterpart to the moonrise (MI350X) startup-time port study. It A/Bs Cre
   7. #53295: 1 s
   8. #54525: 0 s cold vs the streamer
   9. #55966-style reader: 0.3-1 s vs the streamer on this disk, but ~9 s vs the default loader
+  10. flashpack: DiT 1.3 s from a bf16 pack, 10-40× faster than diffusers' own loader, but only ~1 s ahead of SGLang's direct-GPU readers
 * **The moonrise diffusion reader (kevin-mii `parallel-safetensors-diffusion`) had 3 bugs, found here and fixed in d7320c7467:**
   1. misaligned adopted views crashed CuTe kernels at the first step (NVIDIA only)
   2. retained staging buffers held +64 GB of VRAM
@@ -131,7 +132,26 @@ The prestarted worker finishes its own imports before the launcher does and wait
 
 ## flashpack (fal) vs safetensors
 
-FLASHPACK_SECTION
+`scripts/flashpack_bench.py` uses flashpack `b1058b4` (v0.4.x). Its diffusers and transformers mixins wrap `WanTransformer3DModel`, `UMT5EncoderModel`, `CLIPVisionModel` and `AutoencoderKLWan`.
+
+Each component is converted at its serving dtype: DiT, UMT5 and CLIP in bf16, the VAE in fp32. As a control, each is also re-saved as plain safetensors at the same dtype, which separates the reader's effect from the fp32 → bf16 size halving. Conversion takes 73 s (DiT) + 28 s (UMT5) + 6 s + 2 s.
+
+Each load runs in a fresh process, to `cuda`, timed after imports. Columns are mean of 2 (individual runs in brackets). Raw data: `logs/flashpack_load.log`.
+
+| Component | orig: hub checkpoint via diffusers / transformers | st: bf16 safetensors via diffusers | **flashpack** | SGLang direct-GPU, for reference (end-to-end runs above) |
+|---|---|---|---|---|
+| DiT (32.9 GB bf16; 65.6 GB fp32 orig) | 54.7 cold / 26.9 warm | 13.0 / 6.3 | **1.28 / 1.28** (25.7 GB/s) | 3.3-3.5 (Run:ai), 2.6 (parallel reader), fp32 files |
+| UMT5 (11.4 GB bf16; 22.7 GB fp32 orig) | 16.1 / 5.0 | 4.3 / 2.5 | **0.88 / 0.86** | 0.6 (parallel reader, #12 prototype), fp32 files |
+| CLIP (0.6 GB) | 0.34 / 0.13 | 0.62 / 0.43 | 0.59 / 0.57 | 0.1 |
+| VAE (0.5 GB fp32) | 0.27 / 0.16 | 0.25 / 0.14 | 0.29 / 0.29 | 0.3 |
+
+**Reading:**
+
+* **Inside diffusers, flashpack is a 10-40× win.** Diffusers' safetensors path is single-threaded mmap plus a CPU cast. flashpack is O_DIRECT (cold-gated by mincore) + 16 pinned `preadv` threads + overlapped H2D.
+* **Against SGLang it is a much smaller gain.** SGLang already has direct-GPU readers that load the same DiT from the original fp32 files in 2.6-3.3 s. flashpack's remaining edge (1.3 vs 2.6 s for the DiT) is mostly the pre-cast bf16 pack, which halves the bytes. A bf16 safetensors file through the #55966-style reader would get most of it (est. 32.9 GB / 30 GB/s ≈ 1.1 s).
+* **flashpack is slower on small components.** On CLIP and the VAE its fixed per-load cost (pinned buffers, threads) makes it slower than plain safetensors.
+* **Its reader design is the same recipe as #55966.** Both also do sharded distributed reads (flashpack v0.4.1 has sharded reads, #55966 all-gathers slabs). So on SGLang the reader half of flashpack is already covered.
+* **Not tested here:** flashpack inside SGLang. SGLang's DiT is its own class with fused QKV etc., so a flashpack pack of the diffusers module does not map 1:1. Multi-GPU sharded reads also need more than one GPU.
 
 ## Bugs found in the moonrise diffusion reader (`parallel-safetensors-diffusion` @ 0f559dee0f), fixed in d7320c7467
 
@@ -166,7 +186,7 @@ Code is in `prototypes/creatify_10_12_prototype.diff`, applied on main `51d9f3de
 | 8 | Package-distributions once per worker (#53295) | worker imports | 1 s | **Yes.** CPU-bound. |
 | 9 | Pinned parallel reader (#54525) | DiT load | 0 s cold, 2 s warm vs the streamer | **Superseded by #5:** no O_DIRECT and no cross-GPU split. |
 | 10 | Lazy quantization registry (Creatify #8, prototype) | imports | ≈0 alone | **Not alone.** The real win is Creatify #7: the launcher stops importing the registry, worth up to ~13 s on the stack's critical path. |
-| 11 | flashpack | FLASHPACK_RANK_PHASE | FLASHPACK_RANK_SAVED | FLASHPACK_RANK_AMD |
+| 11 | flashpack (fal), as a format for SGLang | DiT / encoder load | est. ~1-1.5 s vs SGLang's fixed parallel reader (DiT 1.3 vs 2.6 s); 10-40× vs diffusers' own loader | **Reader: same as #5, so yes** (O_DIRECT + pinned + streams). The extra gain comes from a pre-cast bf16 pack and does not depend on the platform. A new on-disk format is a large change for ~1 s; a bf16 safetensors re-save through #5 gets most of it. |
 
 **Not measured:**
 * Creatify #13 (prefetch into exportable VRAM)
