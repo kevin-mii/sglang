@@ -301,6 +301,32 @@ def agree_on_buffer_count(
     return buffer_count
 
 
+def agree_on_read_success(
+    error: BaseException | None,
+    path: str,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
+) -> None:
+    """Raise on every rank of the group if any rank failed to read its slab.
+
+    A rank that raised alone would leave its peers waiting for it in the all-gather.
+    """
+    if group is not None:
+        world_size = dist.get_world_size(group)
+        # the lowest failing rank, or world_size when every rank read its slab
+        failed_rank = torch.tensor(
+            [world_size if error is None else dist.get_rank(group)], device=device
+        )
+        dist.all_reduce(failed_rank, op=dist.ReduceOp.MIN, group=group)
+        if error is None and failed_rank.item() < world_size:
+            raise RuntimeError(
+                f"parallel_safetensors: rank {failed_rank.item()} failed to read "
+                f"its slab while loading {path}; that rank raises the error"
+            )
+    if error is not None:
+        raise error
+
+
 def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
     with open(path, "rb") as file:
         (header_bytes,) = struct.unpack("<Q", file.read(8))
@@ -362,7 +388,14 @@ def _staged_weights(
     start = time.perf_counter()
     direct_files = replaced_buffers = 0
 
-    def start_file(file_index: int) -> PendingFile:
+    def start_file(file_index: int) -> PendingFile | None:
+        try:
+            return submit_file_reads(file_index)
+        except Exception as error:  # raised once the load group has agreed on it
+            reader.errors.append(error)
+            return None
+
+    def submit_file_reads(file_index: int) -> PendingFile:
         nonlocal direct_files, replaced_buffers
         path = hf_weights_files[file_index]
         buffer_index = file_index % buffer_count
@@ -400,9 +433,14 @@ def _staged_weights(
         upcoming = start_file(0)
         for file_index in range(len(hf_weights_files)):
             current = upcoming
-            current.wait()
-            if reader.errors:
-                raise reader.errors[0]
+            if current is not None:
+                current.wait()
+            agree_on_read_success(
+                reader.errors[0] if reader.errors else None,
+                hf_weights_files[file_index],
+                device,
+                group,
+            )
             buffer = buffers[current.buffer_index]
             if group is not None:
                 gathered = buffer[: current.slab_bytes * world_size]
