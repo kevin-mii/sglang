@@ -55,6 +55,9 @@ SAFETENSORS_DTYPES = {
     "I32": torch.int32,
     "I16": torch.int16,
     "I8": torch.int8,
+    "U64": torch.uint64,
+    "U32": torch.uint32,
+    "U16": torch.uint16,
     "U8": torch.uint8,
     "BOOL": torch.bool,
     "F8_E4M3": torch.float8_e4m3fn,
@@ -315,25 +318,29 @@ def parallel_safetensors_weights_iterator(
     num_threads: int = DEFAULT_NUM_THREADS,
     direct_io: DirectIoMode = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Yield (name, GPU tensor) for every tensor of the files.
-
-    Every rank of the load group must call this with the same files. A yielded
-    tensor stays valid while the loader holds it: a staging buffer a loader still
-    references is never refilled. If not even one whole-file buffer fits in free GPU
-    memory, the files are loaded by the default safetensors iterator instead.
-    """
+    """The srt load format: resolves the load group, then stages the files."""
     with loading_device_group(load_group) as group:
-        yield from _staged_weights(
-            sorted(hf_weights_files), group, num_threads, direct_io
+        yield from stage_safetensors_on_gpu(
+            hf_weights_files, group, num_threads=num_threads, direct_io=direct_io
         )
 
 
-def _staged_weights(
+def stage_safetensors_on_gpu(
     hf_weights_files: list[str],
     group: dist.ProcessGroup | None,
-    num_threads: int,
-    direct_io: DirectIoMode,
+    *,
+    num_threads: int = DEFAULT_NUM_THREADS,
+    direct_io: DirectIoMode = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Yield (name, GPU tensor) for every tensor of the files, in file order.
+
+    Every rank of `group` must call this with the same files at the same time; each
+    reads 1/N of every file and the slabs are all-gathered. None reads alone. A
+    yielded tensor stays valid while the caller holds it: a staging buffer a caller
+    still references is never refilled. If not even one whole-file buffer fits in
+    free GPU memory, the files are loaded by the default safetensors iterator.
+    """
+    hf_weights_files = sorted(hf_weights_files)
     device = torch.device("cuda", torch.cuda.current_device())
     world_size = dist.get_world_size(group) if group is not None else 1
     rank = dist.get_rank(group) if group is not None else 0
@@ -416,7 +423,12 @@ def _staged_weights(
             last_index = len(header) - 1
             for tensor_index, (name, entry) in enumerate(header.items()):
                 begin, end = entry["data_offsets"]
-                dtype = SAFETENSORS_DTYPES[entry["dtype"]]
+                dtype = SAFETENSORS_DTYPES.get(entry["dtype"])
+                if dtype is None:
+                    raise ValueError(
+                        f"{current.path}: tensor {name} has unsupported safetensors "
+                        f"dtype {entry['dtype']}"
+                    )
                 raw = buffer[data_start + begin : data_start + end]
                 # the loader holds the last tensor until it asks for the next one, by
                 # which time a single buffer is being refilled
