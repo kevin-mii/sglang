@@ -90,6 +90,30 @@ class TestDefaultConfigurator(CustomTestCase):
             config = cfg.calculate_pool_sizes(available_bytes, page_size)
         return mr, cfg, config
 
+    def test_provider_budget_and_pool_use_the_same_page_count(self):
+        from sglang.kernels.plugin_kernels.megakernel.spec import KVPoolLayout
+        from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
+            KVCacheConfigurator,
+        )
+
+        layout = KVPoolLayout(page_size=64, bytes_per_token=512, build=dict)
+        mr = _make_model_runner(self, page_size=64)
+        mr.model = SimpleNamespace(
+            _megakernel=SimpleNamespace(built=SimpleNamespace(pool_layout=layout))
+        )
+        mr.loc_space_scale = 1
+        mr.pool_page_size = 64
+        with mock_cpu_env():
+            sizes = _make_configurator(mr).calculate_pool_sizes(159 * 512, page_size=64)
+            pool = KVCacheConfigurator._build_token_to_kv_pool(
+                mr,
+                sizes=sizes,
+                is_dsa_model=False,
+                is_compressed_kv_model=False,
+                req_to_token_pool=None,
+            )
+        self.assertEqual((pool["size"], pool["page_size"]), (128, 64))
+
     def test_memory_utilization(self):
         """Memory used should be <= available and within 1% of available."""
         available = 10_000_000

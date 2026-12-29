@@ -333,6 +333,20 @@ class SupportsDFlashRuntime(Protocol):
     dflash_runtime: str
 
 
+class DSparkVerification(Protocol):
+    """Optional row layout on a DSpark runtime. Restore logits when declining.
+
+    Otherwise return a closure that accepts SRT's two draws and bonus seed
+    and returns correct lengths, bonus tokens and clipped lengths.
+    """
+
+    def init_draft(self) -> None: ...
+    def finish_capture(self) -> None: ...
+    def prepare(
+        self, output, *, batch, ids, draft, info, eligible
+    ) -> Callable | None: ...
+
+
 @runtime_checkable
 class SupportsDSparkRuntime(Protocol):
     """A target build naming its whole-round DSpark runtime as module:attribute.
@@ -351,6 +365,24 @@ class SupportsDecodeTensorEntry(Protocol):
     """
 
     tensor_binding_kind: int
+
+
+class KVPoolLayout(msgspec.Struct, frozen=True):
+    """An optional target KV pool. SRT still owns slots, page allocation and the draft.
+
+    The factory receives size (tokens), page_size, dtype and device by keyword.
+    bytes_per_token includes all target layers on this rank, excluding the draft.
+    """
+
+    page_size: int
+    bytes_per_token: int
+    build: Callable[..., Any]
+
+    def __post_init__(self):
+        if self.page_size <= 0 or self.bytes_per_token <= 0 or not callable(self.build):
+            raise ValueError(
+                "a KV layout requires a positive budget and a pool factory"
+            )
 
 
 class MegakernelSpec(msgspec.Struct, frozen=True):

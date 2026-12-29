@@ -47,6 +47,7 @@ from sglang.srt.configs.step5 import (
     step5_verify_tokens,
 )
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import model_forward_layout
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -366,7 +367,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers = kvc.layer_info.num_effective_layers
         self._num_layers = num_layers
 
-        self._cell_size = self._compute_cell_size(kvc, num_layers)
+        if (layout := model_forward_layout(kvc.model)) is not None:
+            self._cell_size = layout.bytes_per_token
+        else:
+            self._cell_size = self._compute_cell_size(kvc, num_layers)
         has_kv_on_another_pp_stage = (
             self._cell_size == 0
             and mambaish is not None

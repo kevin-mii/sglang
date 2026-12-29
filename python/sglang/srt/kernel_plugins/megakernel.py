@@ -26,6 +26,7 @@ class MegakernelSelection(msgspec.Struct, frozen=True):
     target: str
     path: str
     api_version: int
+    model_forward: bool = False
 
 
 def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
@@ -37,9 +38,16 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     from sglang.srt.platforms import current_platform
 
     cfg = resolving_view(server_args)
-    if not cfg.enable_megakernel or current_platform.is_cuda():
+    flag = "--enable-megakernel"
+    if (backend := getattr(cfg, "model_forward_backend", None)) is not None:
+        flag = "--model-forward-backend"
+        if backend != "mono":
+            raise ValueError(f"unknown {flag} {backend!r}, expected mono")
+        if not current_platform.is_rocm() or cfg.enable_megakernel:
+            raise ValueError(f"{flag} mono requires ROCm without --enable-megakernel")
+    elif not cfg.enable_megakernel or current_platform.is_cuda():
         return
-    if not (
+    elif not (
         current_platform.is_out_of_tree()
         and current_platform.capabilities.supports_megakernel
     ):
@@ -57,18 +65,16 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     registration = find_target_registration(hf_config.architectures, target=target)
     if registration is None:
         raise ValueError(
-            f"--enable-megakernel: no provider is registered for "
+            f"{flag}: no provider is registered for "
             f"{hf_config.architectures} on {target}"
         )
 
     architecture, path = registration
     for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
         if getattr(cfg, name, False):
-            raise ValueError(
-                f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
-            )
+            raise ValueError(f"{flag} cannot be used with --{name.replace('_', '-')}")
     server_args._oot_megakernel_selection = MegakernelSelection(
-        architecture, target, path, MEGAKERNEL_API_VERSION
+        architecture, target, path, MEGAKERNEL_API_VERSION, backend is not None
     )
 
 
@@ -80,8 +86,13 @@ def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | No
 
     from sglang.srt.platforms import current_platform
 
+    platform_matches = (
+        current_platform.is_rocm()
+        if selection.model_forward
+        else current_platform.is_out_of_tree()
+    )
     if not (
-        current_platform.is_out_of_tree()
+        platform_matches
         and current_platform.capabilities.supports_megakernel
         and current_platform.get_megakernel_target() == selection.target
     ):
@@ -140,7 +151,11 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
 
 def check_oot_megakernel_worker(server_args: ServerArgs) -> None:
     """Keep a selected provider from reaching the stock model worker."""
-    if load_selected_oot_megakernel(server_args) is not None:
+    selection = get_oot_megakernel_selection(server_args)
+    if (
+        load_selected_oot_megakernel(server_args) is not None
+        and not selection.model_forward
+    ):
         raise ValueError(
             "this SGLang build can select the out-of-tree megakernel but "
             "does not yet support installing it in a model worker"

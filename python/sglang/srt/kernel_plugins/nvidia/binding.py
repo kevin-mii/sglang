@@ -40,6 +40,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
+    KVPoolLayout,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -55,6 +56,10 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.megakernel import (
+    get_oot_megakernel_selection,
+    load_selected_oot_megakernel,
+)
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
@@ -1328,6 +1333,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
 def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     """Register the served spec's hooks on SGLang's code and apply them; runs in each
     model process before its workers and model are built, and only with the flag."""
+    selection = get_oot_megakernel_selection(server_args)
+    if selection is not None and selection.model_forward:
+        spec = load_selected_oot_megakernel(server_args)
+        if spec.register_hooks is not None:
+            _apply_hooks(spec, HookSource(plugin_name=selection.path, dist_name=None))
+        return
     if not megakernel_enabled():
         return
     archs = model_config_of(server_args).hf_config.architectures
@@ -1336,8 +1347,12 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
     if spec is None or spec.register_hooks is None:
         return
+    _apply_hooks(spec, _plugin_source())
+
+
+def _apply_hooks(spec, source):
     before = HookRegistry.hook_counts()
-    with HookRegistry.registering_as(_plugin_source()):
+    with HookRegistry.registering_as(source):
         spec.register_hooks()
     targets = sorted(
         target
@@ -1363,7 +1378,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
         ]
     )
     logger.info(
-        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        "Megakernel: %s hooks %d targets before the model is built",
         spec.name,
         len(targets),
     )
@@ -1445,9 +1460,38 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
-    launch_provider: tuple[str, str, int] | None = None,
+    server_args: Any = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
+    selection = get_oot_megakernel_selection(server_args)
+    if selection is not None and selection.model_forward:
+
+        def select():
+            provider = current_platform.get_megakernel_binding()
+            spec, identity = provider.select(server_args, model, hf_config, is_draft)
+            return (provider, spec), identity
+
+        provider, spec = _agree_on_forward(select)
+        context = BuildContext(
+            (), _tokens_per_request(), deadline_s(get_device().watchdog_timeout)
+        )
+        built = _agree_on_forward(
+            lambda: provider.build(spec, model, hf_config, context, is_draft)
+        )
+        dispatch = _Dispatch(built=built, original=model.forward, binding=provider)
+        if spec.prefill_graph and not is_draft:
+            _install_prefill_body(model, spec=spec, dispatch=dispatch)
+        model.forward = dispatch.wrapped()
+        model.__dict__["_megakernel"] = _InstalledMegakernel(
+            built=built, binding=provider, prepare=spec.prepare
+        )
+        model._derived_weight_cache_error = (
+            f"Online weight updates are unsupported by {spec.name}"
+        )
+        logger.info("Installed %s (%s)", spec.name, "draft" if is_draft else "target")
+        return
+
+    launch_provider = getattr(server_args, "_nvidia_megakernel_provider", None)
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
     spec = _find_spec_on_every_rank(
@@ -1486,6 +1530,19 @@ def install_megakernel(
         tokens=tokens,
         tensor_verify=tensor_verify,
     )
+
+
+def _agree_on_forward(stage):
+    """Reject local errors on every TP rank before preparing the next phase."""
+    try:
+        value, signature = stage()
+        error = None
+    except Exception as exc:
+        signature, error = None, f"{type(exc).__name__}: {exc}"
+    results = _gather_tp((signature, error))
+    if error or any(other != signature or failure for other, failure in results):
+        raise ValueError(f"model forward failed across TP ranks: {results}")
+    return value
 
 
 def _install_spec(
@@ -1596,6 +1653,11 @@ def built_megakernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMegakern
     """The object the spec built for this model, or None."""
     installed = _installed(model)
     return None if installed is None else installed.built
+
+
+def model_forward_layout(model) -> KVPoolLayout | None:
+    layout = getattr(built_megakernel(model), "pool_layout", None)
+    return layout if isinstance(layout, KVPoolLayout) else None
 
 
 def prepare_megakernel(model_runner: ModelRunner) -> None:
@@ -2021,7 +2083,7 @@ def _install_prefill_body(
     layer_model = _resolve_transformer_layer_model(model)
     layer_model.forward = dispatch.wrapped_body(layer_model.forward)
     set_external_prefill_body(model, dispatch.built)
-    logger.info("NVIDIA megakernel: %s plans the prefill body", spec.name)
+    logger.info("Megakernel: %s plans the prefill body", spec.name)
 
 
 class _CaptureCheck:

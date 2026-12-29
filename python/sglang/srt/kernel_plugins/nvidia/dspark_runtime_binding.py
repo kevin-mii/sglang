@@ -30,7 +30,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_enabled,
 )
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -86,6 +86,9 @@ BINDINGS: dict[str, WorkerMember] = {
     "kv_injector": WorkerMember("_kv_injector", object),
     "tp_sync": WorkerMember("_tp_sync", object),
     "verify_planner": WorkerMember("_verify_planner", object),
+    "decode_graph_allowed": WorkerMember("_decode_graph_allowed", bool),
+    "simulate_acc_greedy": WorkerMember("_simulate_acc_greedy", bool),
+    "verify_epilogue": WorkerMember("_verify_epilogue", object),
     "observers": WorkerMember("_observers", object),
     "simulated_correct_len": WorkerMember(
         "_simulated_num_correct_drafts", (torch.Tensor, type(None))
@@ -137,14 +140,18 @@ def bind_dspark_runtime(
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
     different batches). Collective."""
-    if not megakernel_enabled():
+    named = (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().kernel.model_forward_backend is not None
+    )
+    if not named and not megakernel_enabled():
         return None
     built = built_megakernel(target_model)
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled
     megakernel_agree((path, attn_dp), what="DSPARK runtime")
-    if built is not None and not offers and get_parallel().tp_rank == 0:
+    if not named and built is not None and not offers and get_parallel().tp_rank == 0:
         logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
             FLAG,
@@ -164,4 +171,9 @@ def bind_dspark_runtime(
         (runtime.target_graph_runner is None, runtime.draft_graph_runner is None),
         what="DSPARK graph runners",
     )
+    if named:
+        megakernel_agree(
+            getattr(runtime, "verification", None) is not None,
+            what="DSPARK verification layout",
+        )
     return runtime

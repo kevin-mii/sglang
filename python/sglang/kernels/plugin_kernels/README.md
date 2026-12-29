@@ -60,6 +60,25 @@ API v5 uses `Requirements.device_targets` for device targeting and replaces
 `MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
 
+### Model forwards on ROCm
+
+`--model-forward-backend mono` uses a model forward supplied by
+`sgl-amd-mono`. Leave `--enable-megakernel` and `--enable-amd-monokernel`
+off. Omitting the backend keeps the built-in forward.
+
+The plugin registers a `MegakernelSpec` for each model architecture with
+`target="rocm"`. The launcher and workers must resolve the same registration.
+SGLang runs the selected loader hooks before loading weights and calls the
+same installer for the target and draft. The backend checks each build before
+SGLang publishes it across tensor-parallel ranks.
+
+For breakable prefill graphs, a target sets `prefill_graph=True`, implements
+`SupportsPrefillBody` and calls its transformer module from the outer forward.
+A target can also provide a `KVPoolLayout` for its own storage. SGLang owns
+page allocation and budgets draft KV separately. An optional
+`DSparkVerification` on the DSpark runtime can redistribute verification rows.
+The worker still owns random draws, acceptance policy and publication.
+
 ### Out-of-tree platform selection
 
 An out-of-tree platform can opt in with `PlatformCapabilities.supports_megakernel`
