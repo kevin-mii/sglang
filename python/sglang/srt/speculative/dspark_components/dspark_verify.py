@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    draw_shared_uniform_samples,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -318,6 +319,7 @@ class TargetVerifyExecutor:
         target_sharded: bool = False,
         vp_stacked_target: bool = False,
         target_on_shard: bool = False,
+        verify_rows: Optional[Callable] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -328,9 +330,37 @@ class TargetVerifyExecutor:
 
         target_on_shard: target_logits are this rank's vocab shard (the worker
         checked that the sharded sampling accept is the only reader).
+
+        verify_rows: a provider's accept for this step (DSparkVerification.prepare).
+        It gets rank 0's draws and returns the same decisions on every TP rank.
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
+
+        if verify_rows is not None:
+            assert target_sharded and self._block_verification and layout is None, (
+                "a provider's accept covers block verification of vocab-sharded drafts"
+            )
+            correct_len, bonus, cap_trim_lens = verify_rows(
+                *draw_shared_uniform_samples(
+                    draft_block.vocab_shard.gather.group,
+                    bs,
+                    self.gamma,
+                    verify_ids_2d.device,
+                )
+            )
+            return build_block_accept(
+                correct_len=correct_len,
+                bonus=bonus,
+                cap_trim_lens=cap_trim_lens,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                tp_sync=self._tp_sync,
+                # The ranks already share these decisions, as after a graph accept.
+                sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
+            )
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,

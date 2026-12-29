@@ -575,6 +575,53 @@ class _DSparkWorker:
         return f"target worker's {name}"
 
 
+class TestModelForwardInstall(CustomTestCase):
+    """--model-forward-backend must not leave part of the model on SGLang's forward."""
+
+    def _install(self, *, prefill_graph, prefill_backend=None, gathered=None):
+        graphs = _fakes.default_cuda_graph_config()
+        if prefill_backend is not None:
+            graphs.prefill.backend = prefill_backend
+        args = server_args(model_forward_backend="mono", cuda_graph_config=graphs)
+        publish(args, role="test")
+        self.addCleanup(reset_context)
+        built = _fakes.FakeBuilt([4])
+        spec = replace(SPEC, build=lambda *_: built, prefill_graph=prefill_graph)
+        selection = SimpleNamespace(architecture=ARCH)
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with (
+            patch.object(
+                binding, "get_oot_megakernel_selection", return_value=selection
+            ),
+            patch.object(binding, "load_selected_oot_megakernel", return_value=spec),
+            patch.object(binding, "deadline_s", return_value=30.0),
+            patch.object(
+                binding, "_gather_tp", side_effect=gathered or (lambda value: [value])
+            ),
+            patch.object(torch.cuda, "get_device_properties", return_value=gpu),
+        ):
+            binding.install_megakernel(
+                model=Lm(),
+                hf_config=SimpleNamespace(architectures=[ARCH]),
+                capture_tail_hooks=[],
+                is_draft=False,
+                server_args=args,
+            )
+
+    def test_prefill_graphs_cannot_capture_sglangs_layers(self):
+        with self.assertRaisesRegex(ValueError, "without a prefill body"):
+            self._install(prefill_graph=True)
+        with self.assertRaisesRegex(ValueError, "require a prefill body"):
+            self._install(prefill_graph=False, prefill_backend="breakable")
+
+    def test_a_failure_on_one_rank_refuses_every_rank(self):
+        with self.assertRaisesRegex(ValueError, "rank 1"):
+            self._install(
+                prefill_graph=False,
+                gathered=lambda value: [value, (None, "ValueError: rank 1")],
+            )
+
+
 class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 

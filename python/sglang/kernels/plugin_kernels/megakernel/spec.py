@@ -333,6 +333,21 @@ class SupportsDFlashRuntime(Protocol):
     dflash_runtime: str
 
 
+class DSparkVerification(Protocol):
+    """A DSpark runtime's optional ``verification``: its own layout of the verify rows."""
+
+    def prepare(self, output, *, batch, ids, draft, info, eligible) -> Callable | None:
+        """After the target verify, on every TP rank. ``eligible`` False means SGLang
+        reads the logits, so the provider must decline.
+
+        To decline, restore ``output`` and ``draft`` to SGLang's layout and return None.
+        To accept, return ``verify_rows(accept_draws, final_draws)``, which returns
+        (correct lengths, bonus tokens, clipped lengths) in batch order. They must be
+        identical on every rank: SGLang does not broadcast them again. SGLang drops
+        the logits after an accept."""
+        ...
+
+
 @runtime_checkable
 class SupportsDSparkRuntime(Protocol):
     """A target build naming its whole-round DSpark runtime as module:attribute.
