@@ -68,16 +68,19 @@ off. Omitting the backend keeps the built-in forward.
 
 The plugin registers a `MegakernelSpec` for each model architecture with
 `target="rocm"`. The launcher and workers must resolve the same registration.
-SGLang runs the selected loader hooks before loading weights and calls the
-same installer for the target and draft. The backend checks each build before
-SGLang publishes it across tensor-parallel ranks.
+SGLang runs the spec's `register_hooks` before loading weights, then installs the
+target and the draft through the same path. Every tensor-parallel rank must
+select and build the same provider, or startup fails on all of them.
 
 For breakable prefill graphs, a target sets `prefill_graph=True`, implements
 `SupportsPrefillBody` and calls its transformer module from the outer forward.
-A target can also provide a `KVPoolLayout` for its own storage. SGLang owns
-page allocation and budgets draft KV separately. An optional
-`DSparkVerification` on the DSpark runtime can redistribute verification rows.
-The worker still owns random draws, acceptance policy and publication.
+A provider that needs a different KV pool or attention backend changes SGLang's
+choice from `register_hooks`.
+
+A DSpark runtime can set `verification` to a `DSparkVerification` that
+redistributes verification rows. The worker still owns the random draws and the
+commit. Simulated acceptance is not part of this interface: a runtime that
+supports it binds `simulated_correct_len` and `simulated_bonus_seed`.
 
 ### Out-of-tree platform selection
 

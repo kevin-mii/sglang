@@ -156,6 +156,12 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
 def check_oot_megakernel_worker(server_args: ServerArgs) -> None:
     """Keep a selected provider from reaching the stock model worker."""
     selection = get_oot_megakernel_selection(server_args)
+    backend = getattr(resolving_view(server_args), "model_forward_backend", None)
+    if backend is not None and (selection is None or not selection.model_forward):
+        raise ValueError(
+            f"--model-forward-backend {backend}: this worker received no selected "
+            "provider and would run SGLang's own forward"
+        )
     if (
         load_selected_oot_megakernel(server_args) is not None
         and not selection.model_forward

@@ -127,6 +127,10 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             with patch.dict(registry._REGISTRY, clear=True):
                 with self.assertRaisesRegex(ValueError, "registration"):
                     megakernel.check_oot_megakernel_worker(child)
+            # arguments rebuilt without the selection must not fall back to SGLang's forward
+            del child._oot_megakernel_selection
+            with self.assertRaisesRegex(ValueError, "received no selected provider"):
+                megakernel.check_oot_megakernel_worker(child)
 
     def test_disabled_flag_skips_selection_even_with_an_exact_registration(self):
         self.register_provider()

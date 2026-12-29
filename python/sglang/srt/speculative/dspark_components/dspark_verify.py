@@ -330,34 +330,46 @@ class TargetVerifyExecutor:
 
         target_on_shard: target_logits are this rank's vocab shard (the worker
         checked that the sharded sampling accept is the only reader).
+
+        verify_rows: a provider's accept for this step (DSparkVerification.prepare).
+        It gets rank 0's draws and returns the same decisions on every TP rank.
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
-        correct_len, bonus, cap_trim_lens = accept_draft_tokens(
-            candidates=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            prefix_lens=prefix_lens,
-            cutoff_layout=layout,
-            block_verification=self._block_verification,
-            verify_rows=verify_rows,
-            bonus_seed=self._simulated_bonus_seed,
-            rejection_noise=self._rejection_noise,
-            target_sharded=target_sharded,
-            vp_stacked_target=vp_stacked_target,
-            simulated_num_correct_drafts=(
-                self._simulated_num_correct_drafts if target_sharded else None
-            ),
-            split_group=self._split_accept_group,
-            target_shard_align=(
-                self.shard_verify.row_align if target_on_shard else None
-            ),
-        )
+        if verify_rows is not None:
+            assert target_sharded and self._block_verification and layout is None
+            correct_len, bonus, cap_trim_lens = verify_rows(
+                *draw_shared_uniform_samples(
+                    draft_block.vocab_shard.gather.group,
+                    bs,
+                    self.gamma,
+                    verify_ids_2d.device,
+                )
+            )
+        else:
+            correct_len, bonus, cap_trim_lens = accept_draft_tokens(
+                candidates=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                prefix_lens=prefix_lens,
+                cutoff_layout=layout,
+                block_verification=self._block_verification,
+                rejection_noise=self._rejection_noise,
+                target_sharded=target_sharded,
+                vp_stacked_target=vp_stacked_target,
+                simulated_num_correct_drafts=(
+                    self._simulated_num_correct_drafts if target_sharded else None
+                ),
+                split_group=self._split_accept_group,
+                target_shard_align=(
+                    self.shard_verify.row_align if target_on_shard else None
+                ),
+            )
         # When target_sharded=True, accept_sampling_sharded already drew the
         # simulated bonus across all vocab shards.
         sim_bonus_info = None if target_sharded else simulate_bonus_sampling_info
@@ -368,6 +380,7 @@ class TargetVerifyExecutor:
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
         if verify_rows is not None:
+            # The ranks already share these decisions, as they do after a graph accept.
             sync_site = SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
         return build_block_accept(
             correct_len=correct_len,
@@ -1650,23 +1663,10 @@ def accept_draft_tokens(
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     split_group=None,
     target_shard_align: Optional[int] = None,
-    verify_rows=None,
-    bonus_seed: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
     (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
     alignment hint (dspark_sharded_accept._target_row)."""
-    if verify_rows is not None:
-        assert target_sharded and block_verification and cutoff_layout is None
-        group = draft_block.vocab_shard.gather.group
-        draws = draw_shared_uniform_samples(
-            group, candidates.shape[0], gamma, candidates.device
-        )
-        if bonus_seed is not None:
-            bonus_seed = (
-                bonus_seed * 1_000_003 + group.rank_in_group * 97 + 1
-            ) & 0x7FFFFFFF
-        return verify_rows(*draws, bonus_seed)
     if target_shard_align is not None:
         assert not sampling_info.facts.any_greedy and _accepts_on_shards(
             draft_block, sampling_info.facts, block_verification

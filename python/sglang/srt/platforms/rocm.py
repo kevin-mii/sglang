@@ -23,11 +23,6 @@ class RocmDeviceMixin(CudaDeviceMixin):
 class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
     """Default in-tree ROCm SRT platform."""
 
-    def get_megakernel_binding(self):
-        from sgl_amd_mono.binding import BINDING
-
-        return BINDING
-
     def get_megakernel_target(self):
         return self.device_name
 

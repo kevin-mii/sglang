@@ -93,6 +93,8 @@ BINDINGS: dict[str, WorkerMember] = {
     "simulated_correct_len": WorkerMember(
         "_simulated_num_correct_drafts", (torch.Tensor, type(None))
     ),
+    # drawn each step before the target verify; pull it then
+    "simulated_bonus_seed": WorkerMember("_simulated_bonus_seed", (int, type(None))),
     "simulated_acc_len_rng": WorkerMember(
         "_simulated_acc_len_rng", (torch.Generator, type(None))
     ),

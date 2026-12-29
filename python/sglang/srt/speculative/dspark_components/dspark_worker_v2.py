@@ -233,11 +233,21 @@ def _target_graph_pool_scope(
     return None
 
 
+def _observers_read_target_logits() -> bool:
+    """Whether an observer reads the whole-vocab target logits after the accept."""
+    return bool(
+        envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+        or block_accept_estimate_enabled()
+    )
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
     _verification: Optional[DSparkVerification] = None
+    _observers_read_logits = False
     _sim_step_raw = None
     _sim_seed_buf = None
     _prepare_inputs_once = False
@@ -761,6 +771,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
         self._verification = getattr(self._runtime, "verification", None)
+        self._observers_read_logits = _observers_read_target_logits()
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
@@ -1011,8 +1022,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 # block eagerly from the graph's hidden states instead. Apart
                 # from being the intended precision fallback, skipping the
                 # unused hook avoids paying for two proposal computations.
-                if self._verification is not None:
-                    self._verification.init_draft()
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
@@ -1031,8 +1040,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
 
-        if self._verification is not None and capture_decode_cuda_graph:
-            self._verification.finish_capture()
+    @property
+    def _simulated_bonus_seed(self) -> Optional[int]:
+        """This step's SGLANG_SIMULATE_ACC_LEN bonus seed, None in production."""
+        return self._verify_executor._simulated_bonus_seed
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers
@@ -1670,7 +1681,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 and not facts.edits_logits
                 and not run_compact
                 and layout is None
-                and host_tree is None,
+                and host_tree is None
+                and not self._observers_read_logits,
             )
         target_logits, info = verify.adjust(
             logits_output,
@@ -1702,8 +1714,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             target_on_shard=target_on_shard,
         )
         accept = verify.commit(accept, logits_output=logits_output)
-        if target_on_shard:
-            # Nothing after the accept reads the shard (TargetVerifyExecutor.target_logits_on_shard).
+        if target_on_shard or verify_rows is not None:
+            # Nothing after the accept reads the shard (TargetVerifyExecutor.target_logits_on_shard)
+            # or a provider's rows, which need not be in batch order.
             logits_output.replace_next_token_logits(None)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
@@ -1890,11 +1903,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             reason = "attention DP"
         elif parallel.pp_size != 1 or not self._hosts_draft:
             reason = "pipeline parallel"
-        elif (
-            envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
-            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
-            or block_accept_estimate_enabled()
-        ):
+        elif _observers_read_target_logits():
             reason = "an observer reads the whole-vocab target logits"
         elif processor is None:
             reason = f"{len(processors)} target LogitsProcessors"

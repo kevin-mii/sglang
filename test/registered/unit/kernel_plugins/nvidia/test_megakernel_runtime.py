@@ -575,6 +575,103 @@ class _DSparkWorker:
         return f"target worker's {name}"
 
 
+class PrefillBody(_fakes.FakeBuilt):
+    """A model forward that also serves the transformer module prefill graphs capture."""
+
+    def plan_body(self, input_ids, forward_batch, *args, **kwargs):
+        return binding.Step(mode="prefill", rows=int(input_ids.shape[0]))
+
+    def forward_body(self, step, original, *args, **kwargs):
+        return "provider body"
+
+    def refill_prefill_graph(self, metadata, forward_batch):
+        pass
+
+    def linear_prefill_graph_seqs(self, backend):
+        return None
+
+
+class TestModelForwardInstall(CustomTestCase):
+    """--model-forward-backend: the spec the launcher selected, on the target and draft."""
+
+    def setUp(self):
+        publish(server_args(), role="test")
+        self.addCleanup(reset_context)
+
+    def _install(self, built, *, is_draft=False, archs=(ARCH,), gathered=None, **spec):
+        lm = Lm()
+        lm.model = Lm()
+        lm.model.layers = torch.nn.ModuleList()
+        spec = replace(SPEC, build=lambda *_: built, **{"prefill_graph": True, **spec})
+        selection = SimpleNamespace(architecture=ARCH, model_forward=True)
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with (
+            patch.object(
+                binding, "get_oot_megakernel_selection", return_value=selection
+            ),
+            patch.object(binding, "load_selected_oot_megakernel", return_value=spec),
+            patch.object(binding, "deadline_s", return_value=30.0),
+            patch.object(
+                binding,
+                "_gather_tp",
+                side_effect=gathered or (lambda x, group=None: [x]),
+            ),
+            patch.object(torch.cuda, "get_device_properties", return_value=gpu),
+        ):
+            binding.install_megakernel(
+                model=lm,
+                hf_config=SimpleNamespace(architectures=list(archs)),
+                capture_tail_hooks=[],
+                is_draft=is_draft,
+                server_args=object(),
+            )
+        return lm
+
+    def test_target_and_draft_run_the_provider(self):
+        built = PrefillBody(range(1, 5))
+        lm = self._install(built)
+        self.assertIs(binding.built_megakernel(lm), built)
+        rows = batch(4)
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            self.assertEqual(lm(rows.input_ids, None, rows), "megakernel")
+        # the forward reads the batch itself
+        self.assertEqual(built.views, [rows])
+        self.assertEqual(lm.model(rows.input_ids, None, rows), "provider body")
+
+        draft = self._install(PrefillBody([4]), is_draft=True, archs=["Draft"])
+        self.assertIn("forward", draft.__dict__)
+        self.assertNotIn("forward", draft.model.__dict__)
+
+    def test_a_build_that_would_leave_a_stock_path_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "without a prefill body"):
+            self._install(_fakes.FakeBuilt([4]))
+        # prefill graphs would capture SGLang's own layers
+        graphs = _fakes.default_cuda_graph_config()
+        graphs.prefill.backend = "breakable"
+        publish(server_args(cuda_graph_config=graphs), role="test")
+        with self.assertRaisesRegex(ValueError, "require a prefill body"):
+            self._install(PrefillBody([4]), prefill_graph=False)
+        with self.assertRaisesRegex(ValueError, "no longer"):
+            self._install(PrefillBody([4]), archs=["Other"])
+        with self.assertRaisesRegex(ValueError, "wrong checkpoint"):
+            self._install(
+                PrefillBody([4]), model_disable_reasons=lambda *_: ["wrong checkpoint"]
+            )
+        draft = PrefillBody([4])
+        draft.dspark_runtime = "module:Runtime"
+        with self.assertRaisesRegex(ValueError, "only the target"):
+            self._install(draft, is_draft=True)
+
+    def test_a_failure_on_one_rank_refuses_every_rank(self):
+        def rank_1_fails(value, group=None):
+            return [value, (None, "ValueError: rank 1")]
+
+        with self.assertRaisesRegex(ValueError, "rank 1"):
+            self._install(PrefillBody([4]), gathered=rank_1_fails)
+
+
 class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 

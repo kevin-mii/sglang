@@ -43,10 +43,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    megakernel_state,
-    model_forward_layout,
-)
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_state
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
@@ -2061,16 +2058,6 @@ class KVCacheConfigurator:
         req_to_token_pool: ReqToTokenPool,
         state: Optional[StateStorage] = None,
     ) -> KVCache:
-        if (layout := model_forward_layout(self.model)) is not None:
-            if self.pool_page_size != layout.page_size or self.is_draft_worker:
-                raise ValueError("incompatible model forward KV layout")
-            return layout.build(
-                size=sizes.max_total_num_tokens,
-                page_size=self.pool_page_size,
-                dtype=self.kv_cache_dtype,
-                device=self.device,
-            )
-
         # MTP drafts sharing the target's sharded allocator need the same shard
         # layout with separate KV storage. Handle them before the normal pool
         # dispatch; targets and drafts without that allocator fall through.

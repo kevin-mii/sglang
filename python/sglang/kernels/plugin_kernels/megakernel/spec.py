@@ -334,17 +334,18 @@ class SupportsDFlashRuntime(Protocol):
 
 
 class DSparkVerification(Protocol):
-    """Optional row layout on a DSpark runtime. Restore logits when declining.
+    """A DSpark runtime's optional ``verification``: its own layout of the verify rows."""
 
-    Otherwise return a closure that accepts SRT's two draws and bonus seed
-    and returns correct lengths, bonus tokens and clipped lengths.
-    """
+    def prepare(self, output, *, batch, ids, draft, info, eligible) -> Callable | None:
+        """After the target verify, on every TP rank. ``eligible`` False means SGLang
+        reads the logits, so the provider must decline.
 
-    def init_draft(self) -> None: ...
-    def finish_capture(self) -> None: ...
-    def prepare(
-        self, output, *, batch, ids, draft, info, eligible
-    ) -> Callable | None: ...
+        To decline, restore ``output`` and ``draft`` to SGLang's layout and return None.
+        To accept, return ``verify_rows(accept_draws, final_draws)``, which returns
+        (correct lengths, bonus tokens, clipped lengths) in batch order. They must be
+        identical on every rank: SGLang does not broadcast them again. SGLang drops
+        the logits after an accept."""
+        ...
 
 
 @runtime_checkable
@@ -365,24 +366,6 @@ class SupportsDecodeTensorEntry(Protocol):
     """
 
     tensor_binding_kind: int
-
-
-class KVPoolLayout(msgspec.Struct, frozen=True):
-    """An optional target KV pool. SRT still owns slots, page allocation and the draft.
-
-    The factory receives size (tokens), page_size, dtype and device by keyword.
-    bytes_per_token includes all target layers on this rank, excluding the draft.
-    """
-
-    page_size: int
-    bytes_per_token: int
-    build: Callable[..., Any]
-
-    def __post_init__(self):
-        if self.page_size <= 0 or self.bytes_per_token <= 0 or not callable(self.build):
-            raise ValueError(
-                "a KV layout requires a positive budget and a pool factory"
-            )
 
 
 class MegakernelSpec(msgspec.Struct, frozen=True):

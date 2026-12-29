@@ -40,7 +40,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    KVPoolLayout,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -1465,30 +1464,12 @@ def install_megakernel(
     """Build the model's spec and install its forward; runs before KV cache sizing."""
     selection = get_oot_megakernel_selection(server_args)
     if selection is not None and selection.model_forward:
-
-        def select():
-            provider = current_platform.get_megakernel_binding()
-            spec, identity = provider.select(server_args, model, hf_config, is_draft)
-            return (provider, spec), identity
-
-        provider, spec = _agree_on_forward(select)
-        context = BuildContext(
-            (), _tokens_per_request(), deadline_s(get_device().watchdog_timeout)
+        _install_model_forward(
+            model=model,
+            hf_config=hf_config,
+            is_draft=is_draft,
+            server_args=server_args,
         )
-        built = _agree_on_forward(
-            lambda: provider.build(spec, model, hf_config, context, is_draft)
-        )
-        dispatch = _Dispatch(built=built, original=model.forward, binding=provider)
-        if spec.prefill_graph and not is_draft:
-            _install_prefill_body(model, spec=spec, dispatch=dispatch)
-        model.forward = dispatch.wrapped()
-        model.__dict__["_megakernel"] = _InstalledMegakernel(
-            built=built, binding=provider, prepare=spec.prepare
-        )
-        model._derived_weight_cache_error = (
-            f"Online weight updates are unsupported by {spec.name}"
-        )
-        logger.info("Installed %s (%s)", spec.name, "draft" if is_draft else "target")
         return
 
     launch_provider = getattr(server_args, "_nvidia_megakernel_provider", None)
@@ -1530,6 +1511,92 @@ def install_megakernel(
         tokens=tokens,
         tensor_verify=tensor_verify,
     )
+
+
+class _ModelForwardBinding:
+    """A named model forward reads the ForwardBatch itself: it needs no step views."""
+
+    def preparation_view(self, model_runner: ModelRunner) -> PreparationView:
+        return PreparationView()
+
+    def prefill_view(self) -> None:
+        return None
+
+    def forward_view(self, forward_batch: Any) -> Any:
+        return forward_batch
+
+
+def _install_model_forward(
+    *,
+    model: torch.nn.Module,
+    hf_config: PretrainedConfig,
+    is_draft: bool,
+    server_args: Any,
+) -> None:
+    """Install the --model-forward-backend spec on the target or its draft."""
+    selection = get_oot_megakernel_selection(server_args)
+
+    def select():
+        spec = load_selected_oot_megakernel(server_args)
+        reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
+        # The spec's checks describe the target; its build validates the draft.
+        if not is_draft:
+            if selection.architecture not in (hf_config.architectures or ()):
+                reasons.append(f"the model is no longer {selection.architecture}")
+            reasons += _model_disable_reasons(
+                spec=spec, model=model, hf_config=hf_config
+            )
+        if reasons:
+            raise ValueError("; ".join(reasons))
+        return spec, (selection, spec.name, is_draft, spec.prepare is not None)
+
+    spec = _agree_on_forward(select)
+    context = BuildContext(
+        (), _tokens_per_request(), deadline_s(get_device().watchdog_timeout)
+    )
+
+    def build():
+        built = spec.build(model, hf_config, context)
+        runtime = getattr(built, "dspark_runtime", "")
+        if is_draft and runtime:
+            raise TypeError("only the target can name a DSpark runtime")
+        if not is_draft:
+            _check_prefill_body(model, spec=spec, built=built)
+        return built, (tuple(built.widths), context.tokens_per_request, runtime)
+
+    built = _agree_on_forward(build)
+    binding = _ModelForwardBinding()
+    dispatch = _Dispatch(built=built, original=model.forward, binding=binding)
+    if spec.prefill_graph and not is_draft:
+        _install_prefill_body(model, spec=spec, dispatch=dispatch)
+    model.forward = dispatch.wrapped()
+    model.__dict__["_megakernel"] = _InstalledMegakernel(
+        built=built, binding=binding, prepare=spec.prepare
+    )
+    model._derived_weight_cache_error = (
+        f"Online weight updates are unsupported by {spec.name}"
+    )
+    logger.info("Installed %s (%s)", spec.name, "draft" if is_draft else "target")
+
+
+def _check_prefill_body(
+    model: torch.nn.Module, *, spec: MegakernelSpec, built: BuiltMegakernel
+) -> None:
+    """Prefill graphs capture the layer module, so a forward replaced only on the outer
+    model would leave them running SGLang's own layers."""
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+        _resolve_transformer_layer_model,
+    )
+
+    if spec.prefill_graph:
+        if not isinstance(built, SupportsPrefillBody):
+            raise TypeError(f"{spec.name} sets prefill_graph without a prefill body")
+        if _resolve_transformer_layer_model(model) is model:
+            raise ValueError(f"{spec.name} needs a separate transformer module")
+        return
+    graph = get_exec().graph.cuda_graph_config
+    if graph is not None and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL):
+        raise ValueError(f"prefill graphs require a prefill body from {spec.name}")
 
 
 def _agree_on_forward(stage):
@@ -1653,11 +1720,6 @@ def built_megakernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMegakern
     """The object the spec built for this model, or None."""
     installed = _installed(model)
     return None if installed is None else installed.built
-
-
-def model_forward_layout(model) -> KVPoolLayout | None:
-    layout = getattr(built_megakernel(model), "pool_layout", None)
-    return layout if isinstance(layout, KVPoolLayout) else None
 
 
 def prepare_megakernel(model_runner: ModelRunner) -> None:
