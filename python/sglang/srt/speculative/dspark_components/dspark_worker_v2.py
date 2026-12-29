@@ -1679,6 +1679,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 info=sampling_info,
                 eligible=not folded_accept
                 and not facts.edits_logits
+                and not batch.return_logprob
+                and sampling_info.sampling_mask_batch_indices is None
                 and not run_compact
                 and layout is None
                 and host_tree is None
