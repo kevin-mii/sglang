@@ -1066,7 +1066,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             buffers=self._draft_sampler_buffers,
-            allow_sharded_sampler=self._verification is not None,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
             fold_verify_ids=self._enable_ring_static_epilogue,
