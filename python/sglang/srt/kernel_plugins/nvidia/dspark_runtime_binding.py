@@ -28,9 +28,10 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     built_megakernel,
     megakernel_agree,
     megakernel_enabled,
+    model_forward_enabled,
 )
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -142,21 +143,18 @@ def bind_dspark_runtime(
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
     different batches). Collective."""
-    named = (
-        get_context().is_config_namespace_published("exec")
-        and get_exec().kernel.model_forward_backend is not None
-    )
-    if not named and not megakernel_enabled():
+    model_forward = model_forward_enabled()
+    if not model_forward and not megakernel_enabled():
         return None
     built = built_megakernel(target_model)
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled
     megakernel_agree((path, attn_dp), what="DSPARK runtime")
-    if not named and built is not None and not offers and get_parallel().tp_rank == 0:
+    if built is not None and not offers and get_parallel().tp_rank == 0:
         logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
-            FLAG,
+            "--model-forward-backend" if model_forward else FLAG,
         )
     if path and attn_dp and get_parallel().tp_rank == 0:
         logger.info(
@@ -173,7 +171,7 @@ def bind_dspark_runtime(
         (runtime.target_graph_runner is None, runtime.draft_graph_runner is None),
         what="DSPARK graph runners",
     )
-    if named:
+    if model_forward:
         megakernel_agree(
             getattr(runtime, "verification", None) is not None,
             what="DSPARK verification layout",

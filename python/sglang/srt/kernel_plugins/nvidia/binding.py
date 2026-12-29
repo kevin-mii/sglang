@@ -44,6 +44,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     SpeculativeRuntimeHooks,
     Step,
     SupportsDecodeTensorEntry,
+    SupportsDSparkRuntime,
     SupportsPrefillBody,
     SupportsStateSlotReset,
     WeightRelayout,
@@ -1332,11 +1333,11 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
 def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     """Register the served spec's hooks on SGLang's code and apply them; runs in each
     model process before its workers and model are built, and only with the flag."""
-    selection = get_oot_megakernel_selection(server_args)
-    if selection is not None and selection.model_forward:
+    if model_forward_enabled():
         spec = load_selected_oot_megakernel(server_args)
         if spec.register_hooks is not None:
-            _apply_hooks(spec, HookSource(plugin_name=selection.path, dist_name=None))
+            path = get_oot_megakernel_selection(server_args).path
+            _apply_hooks(spec, HookSource(plugin_name=path, dist_name=None))
         return
     if not megakernel_enabled():
         return
@@ -1411,6 +1412,13 @@ def megakernel_enabled() -> bool:
     return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
 
 
+def model_forward_enabled() -> bool:
+    """Whether this server runs the --model-forward-backend provider."""
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    return get_exec().kernel.model_forward_backend is not None
+
+
 def _kimi_build_widths(
     max_rows: int, tokens: int, architectures: Any, *, is_draft: bool
 ) -> tuple[int, ...]:
@@ -1462,8 +1470,7 @@ def install_megakernel(
     server_args: Any = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
-    selection = get_oot_megakernel_selection(server_args)
-    if selection is not None and selection.model_forward:
+    if model_forward_enabled():
         _install_model_forward(
             model=model,
             hf_config=hf_config,
@@ -1557,7 +1564,8 @@ def _install_model_forward(
 
     def build():
         built = spec.build(model, hf_config, context)
-        runtime = getattr(built, "dspark_runtime", "")
+        offers = isinstance(built, SupportsDSparkRuntime)
+        runtime = built.dspark_runtime if offers else ""
         if is_draft and runtime:
             raise TypeError("only the target can name a DSpark runtime")
         if not is_draft:

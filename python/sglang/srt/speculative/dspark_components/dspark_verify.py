@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -319,7 +319,7 @@ class TargetVerifyExecutor:
         target_sharded: bool = False,
         vp_stacked_target: bool = False,
         target_on_shard: bool = False,
-        verify_rows=None,
+        verify_rows: Optional[Callable] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -338,7 +338,9 @@ class TargetVerifyExecutor:
             return self.verify_epilogue.read_accept(bs)
 
         if verify_rows is not None:
-            assert target_sharded and self._block_verification and layout is None
+            assert target_sharded and self._block_verification and layout is None, (
+                "a provider's accept covers block verification of vocab-sharded drafts"
+            )
             correct_len, bonus, cap_trim_lens = verify_rows(
                 *draw_shared_uniform_samples(
                     draft_block.vocab_shard.gather.group,

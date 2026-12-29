@@ -26,15 +26,10 @@ class MegakernelSelection(msgspec.Struct, frozen=True):
     target: str
     path: str
     api_version: int
-    model_forward: bool = False
 
 
-def get_oot_megakernel_selection(
-    server_args: ServerArgs | None,
-) -> MegakernelSelection | None:
-    if server_args is None:
-        return None
-    return vars(server_args).get("_oot_megakernel_selection")
+def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
+    return getattr(server_args, "_oot_megakernel_selection", None)
 
 
 def select_oot_megakernel(server_args: ServerArgs) -> None:
@@ -43,7 +38,7 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
 
     cfg = resolving_view(server_args)
     flag = "--enable-megakernel"
-    if (backend := getattr(cfg, "model_forward_backend", None)) is not None:
+    if (backend := cfg.model_forward_backend) is not None:
         flag = "--model-forward-backend"
         if backend != "mono":
             raise ValueError(f"unknown {flag} {backend!r}, expected mono")
@@ -78,21 +73,26 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
         if getattr(cfg, name, False):
             raise ValueError(f"{flag} cannot be used with --{name.replace('_', '-')}")
     server_args._oot_megakernel_selection = MegakernelSelection(
-        architecture, target, path, MEGAKERNEL_API_VERSION, backend is not None
+        architecture, target, path, MEGAKERNEL_API_VERSION
     )
 
 
 def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:
     """Resolve the selected provider against this process's existing registry."""
     selection = get_oot_megakernel_selection(server_args)
+    model_forward = resolving_view(server_args).model_forward_backend is not None
     if selection is None:
+        if model_forward:
+            raise ValueError(
+                "--model-forward-backend: this process received no selected provider"
+            )
         return None
 
     from sglang.srt.platforms import current_platform
 
     platform_matches = (
         current_platform.is_rocm()
-        if selection.model_forward
+        if model_forward
         else current_platform.is_out_of_tree()
     )
     if not (
@@ -155,17 +155,8 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
 
 def check_oot_megakernel_worker(server_args: ServerArgs) -> None:
     """Keep a selected provider from reaching the stock model worker."""
-    selection = get_oot_megakernel_selection(server_args)
-    backend = getattr(resolving_view(server_args), "model_forward_backend", None)
-    if backend is not None and (selection is None or not selection.model_forward):
-        raise ValueError(
-            f"--model-forward-backend {backend}: this worker received no selected "
-            "provider and would run SGLang's own forward"
-        )
-    if (
-        load_selected_oot_megakernel(server_args) is not None
-        and not selection.model_forward
-    ):
+    spec = load_selected_oot_megakernel(server_args)
+    if spec is not None and resolving_view(server_args).model_forward_backend is None:
         raise ValueError(
             "this SGLang build can select the out-of-tree megakernel but "
             "does not yet support installing it in a model worker"

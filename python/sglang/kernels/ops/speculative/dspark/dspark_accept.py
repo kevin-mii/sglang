@@ -95,9 +95,7 @@ def accept_sampling_triton(
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pre-normalized rows can omit the sampling metadata and draft input."""
-    if target_probs is None and sampling_info is None:
-        raise ValueError("sampling_info is required to normalize target logits")
+    """``sampling_info`` and ``draft_input`` may be None when ``target_probs`` is given."""
     return _dispatch_accept_sampling(
         gather_bonus=gather_two_level_bonus_triton,
         candidates=candidates,
