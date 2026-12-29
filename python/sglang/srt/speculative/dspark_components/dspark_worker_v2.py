@@ -13,7 +13,10 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    DSparkVerification,
+    bind_dspark_runtime,
+)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -236,6 +239,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
+    _verification: Optional[DSparkVerification] = None
     _sim_step_raw = None
     _sim_seed_buf = None
     _prepare_inputs_once = False
@@ -756,6 +760,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Before either graph captures: a megakernel runtime's graph runners replace
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        self._verification = getattr(self._runtime, "verification", None)
         if self._runtime is not None:
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
@@ -997,6 +1002,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 # block eagerly from the graph's hidden states instead. Apart
                 # from being the intended precision fallback, skipping the
                 # unused hook avoids paying for two proposal computations.
+                if self._verification is not None:
+                    self._verification.init_draft()
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
@@ -1014,6 +1021,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+
+        if self._verification is not None and capture_decode_cuda_graph:
+            self._verification.finish_capture()
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers
@@ -1036,6 +1046,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             buffers=self._draft_sampler_buffers,
+            allow_sharded_sampler=self._verification is not None,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
             fold_verify_ids=self._enable_ring_static_epilogue,
@@ -1638,6 +1649,20 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
+        verify_rows = None
+        if self._verification is not None:
+            verify_rows = self._verification.prepare(
+                logits_output,
+                batch=batch,
+                ids=verify_ids_2d,
+                draft=draft_block,
+                info=sampling_info,
+                eligible=not folded_accept
+                and not facts.edits_logits
+                and not run_compact
+                and layout is None
+                and host_tree is None,
+            )
         target_logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -1663,6 +1688,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             target_sharded=logits_output.vocab_slice is not None,
+            verify_rows=verify_rows,
             vp_stacked_target=use_vp_sharded,
             target_on_shard=target_on_shard,
         )

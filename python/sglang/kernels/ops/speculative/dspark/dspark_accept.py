@@ -84,8 +84,8 @@ def accept_sampling_triton(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
@@ -95,6 +95,9 @@ def accept_sampling_triton(
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pre-normalized rows can omit the sampling metadata and draft input."""
+    if target_probs is None and sampling_info is None:
+        raise ValueError("sampling_info is required to normalize target logits")
     return _dispatch_accept_sampling(
         gather_bonus=gather_two_level_bonus_triton,
         candidates=candidates,
@@ -208,8 +211,8 @@ def _accept_sampling_core(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo | _RequestSlice,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | _RequestSlice | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -238,7 +241,7 @@ def _accept_sampling_core(
         uniform_width=uniform_width,
         device=device,
     )
-    plain = not sampling_info.facts.truncates
+    plain = target_probs is None and not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
         and target_probs is None
@@ -361,8 +364,8 @@ def _dispatch_accept_sampling(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -411,7 +414,7 @@ def _dispatch_accept_sampling(
 
 
 def _accept_sampling_local(
-    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice, **kwargs
+    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice | None, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         sampling_info=sampling_info, **kwargs
@@ -527,6 +530,20 @@ def _accept_sampling_rows(
     )
 
 
+def draw_shared_uniform_samples(
+    group, bs: int, gamma: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
+    # coins for every request even if another rank's stream has drifted.
+    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
+    uniform_samples = coins[: bs * gamma].view(bs, gamma)
+    uniform_samples_final = coins[bs * gamma :]
+    uniform_samples.uniform_()
+    uniform_samples_final.uniform_()
+    group.broadcast(coins, src=0)
+    return uniform_samples, uniform_samples_final
+
+
 def _accept_sampling_split(
     *,
     group,
@@ -543,14 +560,9 @@ def _accept_sampling_split(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
-    # coins for every request even if another rank's stream has drifted.
-    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
-    uniform_samples = coins[: bs * gamma].view(bs, gamma)
-    uniform_samples_final = coins[bs * gamma :]
-    uniform_samples.uniform_()
-    uniform_samples_final.uniform_()
-    group.broadcast(coins, src=0)
+    uniform_samples, uniform_samples_final = draw_shared_uniform_samples(
+        group, bs, gamma, device
+    )
     chunk = (bs + group.world_size - 1) // group.world_size
     start = min(group.rank_in_group * chunk, bs)
     end = min(start + chunk, bs)
@@ -846,11 +858,17 @@ def _softmax_temp_write_kernel(
         tl.store(out_base + offs, tl.exp(x - row_max) / sum_exp, mask=vmask)
 
 
+def softmax_temp_split_count(rows: int) -> int:
+    """Number of reduction splits before rounding to whole vocabulary blocks."""
+    return max(1, min(64, triton.cdiv(1024, rows)))
+
+
 def softmax_temp_triton(
     *,
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     rows_per_request: int,
+    reduction_rows: Optional[int] = None,
 ) -> torch.Tensor:
     num_rows, vocab = logits.shape[0], logits.shape[-1]
     bs = num_rows // rows_per_request
@@ -877,7 +895,11 @@ def softmax_temp_triton(
     # A verify has only bs x block rows: split each row over enough programs to fill the GPU. One pass writes
     # per-chunk max / sum-exp, the second combines them and writes its normalized chunk.
     BLOCK_V = 2048
-    num_splits = max(1, min(64, triton.cdiv(1024, num_rows)))
+    # When ranks own different requests, match the unsliced batch's reduction
+    # order. Even small rounding differences can change an acceptance decision.
+    num_splits = softmax_temp_split_count(
+        num_rows if reduction_rows is None else reduction_rows
+    )
     chunk = triton.cdiv(triton.cdiv(vocab, num_splits), BLOCK_V) * BLOCK_V
     num_splits = triton.cdiv(vocab, chunk)
     stats = torch.empty(
@@ -1264,7 +1286,7 @@ def finalize_accept_lens(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["bs"])
 def _finalize_accept_lens_kernel(
     correct_len_ptr,
     cap_trim_ptr,

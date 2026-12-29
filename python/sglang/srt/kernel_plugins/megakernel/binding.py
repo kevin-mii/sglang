@@ -87,7 +87,7 @@ if TYPE_CHECKING:
         DecodeCudaGraphRunner,
     )
 
-from sglang.srt.kernel_plugins.megakernel.dispatch import _Dispatch
+from sglang.srt.kernel_plugins.megakernel.dispatch import ForwardDispatch as _Dispatch
 from sglang.srt.kernel_plugins.megakernel.views import (
     _VIEW_DTYPES,
     DsaView,
@@ -797,8 +797,11 @@ def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
 
 def megakernel_draft_sampler(draft_model: torch.nn.Module) -> Optional[Callable]:
     """The built draft spec's draft_sampler factory, or None for SGLang's proposal."""
-    installed = _installed(draft_model)
-    return None if installed is None else installed.built.draft_sampler
+    installed = installed_megakernel(draft_model)
+    if isinstance(installed, _InstalledMegakernel):
+        return installed.built.draft_sampler
+    # A platform may expose a sampler without enabling other forward entries.
+    return getattr(installed, "draft_sampler", None)
 
 
 def megakernel_entry(model: torch.nn.Module, name: str) -> Optional[Callable]:
@@ -1280,11 +1283,8 @@ class ForwardBinding(ProviderBinding):
                 tensor_entry=installed.tensor_entry,
                 is_capturing=self.is_capturing,
             )
-            forward = dispatch.wrapped()
-            prefill = (
-                _stage_prefill_body(model, spec=spec, dispatch=dispatch)
-                if options.prefill_graph
-                else None
+            publish_forward = stage_model_forward(
+                model, spec=spec, dispatch=dispatch, prefill_graph=options.prefill_graph
             )
             capture = (
                 _CaptureCheck(spec=spec, dispatch=dispatch, log_prefix=self.log_prefix)
@@ -1293,9 +1293,7 @@ class ForwardBinding(ProviderBinding):
             )
 
             def publish():
-                model.forward = forward
-                if prefill is not None:
-                    prefill()
+                publish_forward()
                 if capture is not None:
                     model_runner.capture_tail_hooks.append(capture)
 
@@ -1310,23 +1308,38 @@ class ForwardBinding(ProviderBinding):
         )
 
 
-def _stage_prefill_body(
-    model: torch.nn.Module, *, spec: MegakernelSpec, dispatch: _Dispatch
+def stage_model_forward(
+    model: torch.nn.Module,
+    *,
+    spec: MegakernelSpec,
+    dispatch: _Dispatch,
+    prefill_graph: bool,
 ) -> Callable[[], None]:
-    """Resolve the prefill graph body before publishing either forward."""
+    """Resolve both wrappers before the TP publication barrier."""
+    forward = dispatch.wrapped()
+    if not prefill_graph:
+        return lambda: setattr(model, "forward", forward)
+
     from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
         _resolve_transformer_layer_model,
         set_external_prefill_body,
     )
 
-    if not isinstance(dispatch.built, SupportsPrefillBody):
+    if not (
+        isinstance(dispatch.built, SupportsPrefillBody)
+        and callable(dispatch.built.plan_body)
+        and callable(dispatch.built.forward_body)
+    ):
         _refuse([f"{spec.name} sets prefill_graph without SupportsPrefillBody"])
     layer_model = _resolve_transformer_layer_model(model)
-    forward = dispatch.wrapped_body(layer_model.forward)
+    if layer_model is model:
+        _refuse([f"{spec.name} requires a distinct transformer body"])
+    body = dispatch.wrapped_body(layer_model.forward)
 
     def publish():
-        layer_model.forward = forward
+        layer_model.forward = body
         set_external_prefill_body(model, dispatch.built)
+        model.forward = forward
         logger.info("megakernel: %s plans the prefill body", spec.name)
 
     return publish

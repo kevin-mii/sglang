@@ -71,6 +71,7 @@ class DsparkDraftSampler:
         base_logits_layout: Optional[DraftParallelLayout] = None,
         fold_verify_ids: bool = False,
         verify_ids_out: Optional[torch.Tensor] = None,
+        allow_sharded_sampler: bool = False,
     ):
         self.model = model
         self._base_logits_layout = base_logits_layout
@@ -188,7 +189,15 @@ class DsparkDraftSampler:
             ),
             specialize=acceptance_estimator is None
             and self.vp_size == 1
-            and not self.sharded_accept,
+            and (
+                not self.sharded_accept
+                or (
+                    allow_sharded_sampler
+                    and self.confidence_out is None
+                    and (base_logits_layout is None or not base_logits_layout.local_dp)
+                    and not tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+                )
+            ),
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits: Optional[torch.Tensor] = (
@@ -416,6 +425,7 @@ def maybe_build_draft_sampler(
     base_logits_layout: Optional[DraftParallelLayout] = None,
     fold_verify_ids: bool = False,
     verify_ids_out: Optional[torch.Tensor] = None,
+    allow_sharded_sampler: bool = False,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -458,6 +468,7 @@ def maybe_build_draft_sampler(
         base_logits_layout=base_logits_layout,
         fold_verify_ids=fold_verify_ids,
         verify_ids_out=verify_ids_out,
+        allow_sharded_sampler=allow_sharded_sampler,
     )
     if tp_rank == 0:
         logger.info(

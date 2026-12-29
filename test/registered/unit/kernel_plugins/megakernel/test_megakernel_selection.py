@@ -124,6 +124,25 @@ class TestMegakernelSelection(unittest.TestCase):
         provider.install_hooks.assert_called_once_with(args, gpu_id=3)
         provider.plan.assert_called_once_with(runner)
 
+    def test_named_backend_uses_the_selected_platform_binding(self):
+        self.register_provider()
+        with self.assertRaisesRegex(ValueError, "requires ROCm"):
+            self.select(enabled=False, model_forward_backend="mono")
+        with patch.object(self.platform, "is_rocm", return_value=True):
+            with self.assertRaisesRegex(ValueError, "without --enable-megakernel"):
+                self.select(model_forward_backend="mono")
+            args = self.select(enabled=False, model_forward_backend="mono")
+            self.assertIs(lifecycle.load_selected_megakernel(args), self.provider.SPEC)
+
+    def test_sampler_only_record_survives_platform_preparation(self):
+        factory = object()
+        sampler = SimpleNamespace(draft_sampler=factory)
+        model = SimpleNamespace(_megakernel=sampler)
+        lifecycle.prepare_megakernel(SimpleNamespace(model=model))
+        self.assertIs(binding.megakernel_draft_sampler(model), factory)
+        self.assertIsNone(lifecycle.megakernel_dispatch(model))
+        self.assertIsNone(lifecycle.megakernel_pool_layout(model))
+
     def test_disabled_flag_never_loads_platform_binding(self):
         self.register_provider()
         model = SimpleNamespace()

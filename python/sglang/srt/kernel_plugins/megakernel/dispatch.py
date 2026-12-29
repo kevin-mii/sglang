@@ -18,7 +18,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 
 
-class _Dispatch:
+class ForwardDispatch:
     """The installed forward: covered steps run the built megakernel."""
 
     def __init__(

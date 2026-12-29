@@ -40,7 +40,7 @@ class DsparkDraftStrategy:
 
 
 class _SpecializedDsparkDraftStrategy(DsparkDraftStrategy):
-    log_suffix = "; the NVIDIA megakernel may run it"
+    log_suffix = "; the provider may run it"
 
     def __init__(self, steps: DraftSteps) -> None:
         self._steps = steps
