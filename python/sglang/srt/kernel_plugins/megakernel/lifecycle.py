@@ -83,7 +83,13 @@ class ProviderBinding(ABC):
 def _provider_binding(server_args: ServerArgs) -> ProviderBinding | None:
     from sglang.srt.platforms import current_platform
 
-    if not getattr(resolving_view(server_args), "enable_megakernel", False):
+    cfg = resolving_view(server_args)
+    if getattr(cfg, "model_forward_backend", None):
+        if not current_platform.is_rocm() or cfg.enable_megakernel:
+            raise ValueError(
+                "--model-forward-backend requires ROCm without --enable-megakernel"
+            )
+    elif not getattr(cfg, "enable_megakernel", False):
         return None
     return current_platform.get_megakernel_binding(server_args)
 
