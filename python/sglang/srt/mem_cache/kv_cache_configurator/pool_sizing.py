@@ -366,7 +366,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers = kvc.layer_info.num_effective_layers
         self._num_layers = num_layers
 
-        self._cell_size = self._compute_cell_size(kvc, num_layers)
+        # Override only the target. The draft budget below is independent.
+        layout = kvc.model_forward_layout
+        self._cell_size = (
+            layout.bytes_per_token
+            if layout is not None
+            else self._compute_cell_size(kvc, num_layers)
+        )
         has_kv_on_another_pp_stage = (
             self._cell_size == 0
             and mambaish is not None

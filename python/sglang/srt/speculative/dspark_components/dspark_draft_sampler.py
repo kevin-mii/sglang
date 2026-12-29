@@ -51,6 +51,8 @@ class DsparkDraftSampler:
 
     verify_ids = None
     vp_size: int = 1
+    # A bound verification layout can keep requests on their owning ranks.
+    propose_local = None
 
     def __init__(
         self,
@@ -261,6 +263,10 @@ class DsparkDraftSampler:
                 gamma=self.gamma,
             )
         anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+        if self.propose_local is not None and self.propose_local(
+            self, model_hidden, anchor
+        ):
+            return
         draft_tokens, confidence_features = self._draft_strategy.run(
             model_hidden=model_hidden,
             sample_hidden=sample_hidden,
