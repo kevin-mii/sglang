@@ -38,18 +38,18 @@ logger = logging.getLogger(__name__)
 
 
 class DSparkVerification(Protocol):
-    """Optional layout shared by the proposal, verify graphs and stock round.
+    """Optional request ownership for the stock round.
 
-    The host owns sampling policy, logits edits and result publication. A
-    provider that declines a batch restores both tensors before returning None.
+    A layout must restore ordinary logits before declining a batch. Otherwise
+    the executor supplies the shared random draws and finalizes its decisions.
     """
 
-    def init_draft(self, sampler) -> None: ...
+    def init_draft(self) -> None: ...
+    def draft_sampler(self, **inputs) -> Callable: ...
     def finish_capture(self) -> None: ...
-    def prepare(self, output, *, batch, ids, draft, info, eligible): ...
-    def finalize(
-        self, layout, executor, *, ids, draft, info, prefix_lens, draft_tokens
-    ): ...
+    def prepare(
+        self, output, *, batch, ids, draft, info, eligible
+    ) -> Callable | None: ...
 
 
 class DSparkRuntime(Protocol):
@@ -98,9 +98,9 @@ BINDINGS: dict[str, WorkerMember] = {
     "kv_injector": WorkerMember("_kv_injector", object),
     "tp_sync": WorkerMember("_tp_sync", object),
     "verify_planner": WorkerMember("_verify_planner", object),
-    "verify_executor": WorkerMember("_verify_executor", object),
     "decode_graph_allowed": WorkerMember("_decode_graph_allowed", bool),
     "simulate_acc_greedy": WorkerMember("_simulate_acc_greedy", bool),
+    "verify_epilogue": WorkerMember("_verify_epilogue", object),
     "observers": WorkerMember("_observers", object),
     "simulated_correct_len": WorkerMember(
         "_simulated_num_correct_drafts", (torch.Tensor, type(None))
@@ -122,16 +122,6 @@ BINDINGS: dict[str, WorkerMember] = {
 }
 
 
-class DSparkSampling(msgspec.Struct, frozen=True):
-    """Keep acceptance, RNG and reduction order identical to the worker's."""
-
-    draft_softmax: Callable
-    split_count: Callable
-    draw_uniforms: Callable
-    accept_from_probs: Callable
-    gather_bonus: Callable
-
-
 class DSparkBinding:
     """A runtime's view of its worker: the bindings it declared, read by name."""
 
@@ -142,18 +132,6 @@ class DSparkBinding:
             raise RuntimeError(f"{FLAG}: the DSPARK binding has no name {unknown}")
         self._worker = worker
         self._names = names
-
-    @staticmethod
-    def sampling() -> DSparkSampling:
-        from sglang.kernels.ops.speculative.dspark import dspark_accept
-
-        return DSparkSampling(
-            draft_softmax=dspark_accept.softmax_temp_triton,
-            split_count=dspark_accept.softmax_temp_split_count,
-            draw_uniforms=dspark_accept.draw_shared_uniform_samples,
-            accept_from_probs=dspark_accept.accept_sampling_from_probs,
-            gather_bonus=dspark_accept.gather_two_level_bonus_triton,
-        )
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
@@ -178,16 +156,14 @@ def bind_dspark_runtime(
         get_context().is_config_namespace_published("exec")
         and get_exec().kernel.model_forward_backend is not None
     )
-    if not megakernel_enabled() and not named:
+    if not named and not megakernel_enabled():
         return None
     built = built_megakernel(target_model)
-    if named and not getattr(built, "dspark_runtime", ""):
-        return None
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled
     megakernel_agree((path, attn_dp), what="DSPARK runtime")
-    if built is not None and not offers and get_parallel().tp_rank == 0:
+    if not named and built is not None and not offers and get_parallel().tp_rank == 0:
         logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
             FLAG,

@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    draw_shared_uniform_samples,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -317,6 +318,7 @@ class TargetVerifyExecutor:
         target_sharded: bool = False,
         vp_stacked_target: bool = False,
         target_on_shard: bool = False,
+        verify_rows=None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -341,6 +343,8 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             cutoff_layout=layout,
             block_verification=self._block_verification,
+            verify_rows=verify_rows,
+            bonus_seed=self._simulated_bonus_seed,
             rejection_noise=self._rejection_noise,
             target_sharded=target_sharded,
             vp_stacked_target=vp_stacked_target,
@@ -361,6 +365,8 @@ class TargetVerifyExecutor:
             if greedy_bonus
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
+        if verify_rows is not None:
+            sync_site = SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
         return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
@@ -1579,10 +1585,23 @@ def accept_draft_tokens(
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     split_group=None,
     target_shard_align: Optional[int] = None,
+    verify_rows=None,
+    bonus_seed: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
     (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
     alignment hint (dspark_sharded_accept._target_row)."""
+    if verify_rows is not None:
+        assert target_sharded and block_verification and cutoff_layout is None
+        group = draft_block.vocab_shard.gather.group
+        draws = draw_shared_uniform_samples(
+            group, candidates.shape[0], gamma, candidates.device
+        )
+        if bonus_seed is not None:
+            bonus_seed = (
+                bonus_seed * 1_000_003 + group.rank_in_group * 97 + 1
+            ) & 0x7FFFFFFF
+        return verify_rows(*draws, bonus_seed)
     if target_shard_align is not None:
         assert not sampling_info.facts.any_greedy and _accepts_on_shards(
             draft_block, sampling_info.facts, block_verification

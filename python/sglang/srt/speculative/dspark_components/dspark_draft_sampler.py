@@ -51,8 +51,6 @@ class DsparkDraftSampler:
 
     verify_ids = None
     vp_size: int = 1
-    # A bound verification layout can keep requests on their owning ranks.
-    propose_local = None
 
     def __init__(
         self,
@@ -73,6 +71,7 @@ class DsparkDraftSampler:
         base_logits_layout: Optional[DraftParallelLayout] = None,
         fold_verify_ids: bool = False,
         verify_ids_out: Optional[torch.Tensor] = None,
+        verification=None,
     ):
         self.model = model
         self._base_logits_layout = base_logits_layout
@@ -188,9 +187,16 @@ class DsparkDraftSampler:
                     self.out.device,
                 )
             ),
-            specialize=acceptance_estimator is None
-            and self.vp_size == 1
-            and not self.sharded_accept,
+            specialize=acceptance_estimator is None and self.vp_size == 1,
+            sharded=self.sharded_accept,
+            sharded_factory=(
+                verification.draft_sampler
+                if verification is not None
+                and self.confidence_out is None
+                and (base_logits_layout is None or not base_logits_layout.local_dp)
+                and not tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+                else None
+            ),
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits: Optional[torch.Tensor] = (
@@ -263,10 +269,6 @@ class DsparkDraftSampler:
                 gamma=self.gamma,
             )
         anchor = input_ids.view(bs, self.query_token_num)[:, 0]
-        if self.propose_local is not None and self.propose_local(
-            self, model_hidden, anchor
-        ):
-            return
         draft_tokens, confidence_features = self._draft_strategy.run(
             model_hidden=model_hidden,
             sample_hidden=sample_hidden,
@@ -422,6 +424,7 @@ def maybe_build_draft_sampler(
     base_logits_layout: Optional[DraftParallelLayout] = None,
     fold_verify_ids: bool = False,
     verify_ids_out: Optional[torch.Tensor] = None,
+    verification=None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -464,6 +467,7 @@ def maybe_build_draft_sampler(
         base_logits_layout=base_logits_layout,
         fold_verify_ids=fold_verify_ids,
         verify_ids_out=verify_ids_out,
+        verification=verification,
     )
     if tp_rank == 0:
         logger.info(

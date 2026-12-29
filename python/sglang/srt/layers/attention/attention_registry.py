@@ -549,12 +549,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
     from sglang.srt.configs.step5 import Step5Config
     from sglang.srt.kernel_plugins.megakernel.lifecycle import built_megakernel
 
-    provider = (
-        built_megakernel(runner.model)
-        if getattr(runner, "model", None) is not None
-        else None
-    )
-    if provider is not None and hasattr(provider, "wrap_attention_backend"):
+    provider = built_megakernel(getattr(runner, "model", None))
+    if hasattr(provider, "wrap_attention_backend"):
         return provider.wrap_attention_backend(runner, full_attn_backend)
 
     if isinstance(runner.model_config.hf_text_config, (Dots3Config, Step5Config)):

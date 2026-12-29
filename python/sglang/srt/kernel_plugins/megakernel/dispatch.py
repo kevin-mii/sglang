@@ -15,11 +15,10 @@ import msgspec
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuiltMegakernel,
     Step,
-    SupportsPrefillBody,
 )
 
 
-class _Dispatch:
+class ForwardDispatch:
     """The installed forward: covered steps run the built megakernel."""
 
     def __init__(
@@ -102,40 +101,3 @@ class _Dispatch:
             )
 
         return forward
-
-
-def stage_model_forward(
-    model: Any, built: BuiltMegakernel, binding: Any, *, require_body: bool
-) -> Callable[[], None]:
-    """Prepare both forward wrappers before publishing either on any rank."""
-    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-        _resolve_transformer_layer_model,
-        set_external_prefill_body,
-    )
-
-    dispatch = _Dispatch(built=built, original=model.forward, binding=binding)
-    outer = dispatch.wrapped()
-    inner = None
-    if isinstance(built, SupportsPrefillBody):
-        for method in (
-            built.plan_body,
-            built.forward_body,
-            built.refill_prefill_graph,
-            built.linear_prefill_graph_seqs,
-        ):
-            if not callable(method):
-                raise TypeError("SupportsPrefillBody requires callable methods")
-        inner = _resolve_transformer_layer_model(model)
-        if inner is model:
-            raise ValueError("Missing transformer")
-        body = dispatch.wrapped_body(inner.forward)
-    elif require_body:
-        raise ValueError("Cannot capture without prefill body")
-
-    def publish():
-        if inner is not None:
-            inner.forward = body
-            set_external_prefill_body(model, built)
-        model.forward = outer
-
-    return publish

@@ -40,7 +40,7 @@ class DsparkDraftStrategy:
 
 
 class _SpecializedDsparkDraftStrategy(DsparkDraftStrategy):
-    log_suffix = "; the NVIDIA megakernel may run it"
+    log_suffix = "; the provider may run it"
 
     def __init__(self, steps: DraftSteps) -> None:
         self._steps = steps
@@ -85,12 +85,14 @@ def bind_dspark_draft_strategy(
     step_temperatures: torch.Tensor,
     allocate_step_logits: Callable[[], torch.Tensor],
     specialize: bool = True,
+    sharded: bool = False,
+    sharded_factory: Callable | None = None,
 ) -> BoundDsparkDraftStrategy:
     """Resolve the DSpark proposal once and keep per-batch fallback in the facade.
     ``specialize=False`` keeps the stock proposal, which writes every step-logits row."""
 
-    factory = megakernel_draft_sampler(draft_model) if specialize else None
-    if factory is None:
+    factory = sharded_factory if sharded else megakernel_draft_sampler(draft_model)
+    if not specialize or factory is None:
         return BoundDsparkDraftStrategy(_STOCK_DRAFT_STRATEGY, None)
 
     step_logits = None if greedy_draft else allocate_step_logits()

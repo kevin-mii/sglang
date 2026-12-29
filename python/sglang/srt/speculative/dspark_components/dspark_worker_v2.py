@@ -1002,6 +1002,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 # block eagerly from the graph's hidden states instead. Apart
                 # from being the intended precision fallback, skipping the
                 # unused hook avoids paying for two proposal computations.
+                if self._verification is not None:
+                    self._verification.init_draft()
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
@@ -1016,11 +1018,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "DP-spanning LM-head VP with DSpark requires folded CUDA-graph "
                     "DsparkDraftSampler (ensure decode CUDA graph capture succeeds)."
                 )
-            if self._verification is not None and capture_decode_cuda_graph:
-                self._verification.init_draft(self._draft_sampler)
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+
         if self._verification is not None and capture_decode_cuda_graph:
             self._verification.finish_capture()
 
@@ -1045,6 +1046,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             buffers=self._draft_sampler_buffers,
+            verification=self._verification,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
             fold_verify_ids=self._enable_ring_static_epilogue,
@@ -1647,9 +1649,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
-        provider_layout = None
+        verify_rows = None
         if self._verification is not None:
-            provider_layout = self._verification.prepare(
+            verify_rows = self._verification.prepare(
                 logits_output,
                 batch=batch,
                 ids=verify_ids_2d,
@@ -1673,33 +1675,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
-        if provider_layout is not None:
-            accept = self._verification.finalize(
-                provider_layout,
-                self._verify_executor,
-                ids=verify_ids_2d,
-                draft=draft_block,
-                info=sampling_info,
-                prefix_lens=prefix_lens,
-                draft_tokens=draft_tokens,
-            )
-        else:
-            accept = self._verify_executor.accept_and_finalize(
-                folded_accept=folded_accept,
-                bs=bs,
-                verify_ids_2d=verify_ids_2d,
-                target_logits=target_logits,
-                draft_block=draft_block,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-                layout=layout,
-                prefix_lens=prefix_lens,
-                draft_tokens=draft_tokens,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-                target_sharded=logits_output.vocab_slice is not None,
-                vp_stacked_target=use_vp_sharded,
-                target_on_shard=target_on_shard,
-            )
+        accept = self._verify_executor.accept_and_finalize(
+            folded_accept=folded_accept,
+            bs=bs,
+            verify_ids_2d=verify_ids_2d,
+            target_logits=target_logits,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            layout=layout,
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            target_sharded=logits_output.vocab_slice is not None,
+            verify_rows=verify_rows,
+            vp_stacked_target=use_vp_sharded,
+            target_on_shard=target_on_shard,
+        )
         accept = verify.commit(accept, logits_output=logits_output)
         if target_on_shard:
             # Nothing after the accept reads the shard (TargetVerifyExecutor.target_logits_on_shard).

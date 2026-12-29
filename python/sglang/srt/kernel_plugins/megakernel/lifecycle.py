@@ -299,7 +299,7 @@ class InstalledMegakernel:
 
 
 @dataclass(kw_only=True)
-class _PlatformMegakernel(InstalledMegakernel):
+class PlatformMegakernel(InstalledMegakernel):
     selection: MegakernelSelection
     prepared: bool = False
 
@@ -352,19 +352,19 @@ def megakernel_state(model) -> SupportsStateSlotReset | None:
 def prepare_megakernel(model_runner: ModelRunner) -> None:
     """Prepare the same installation used for pool sizing and dispatch."""
     installed = installed_megakernel(model_runner.model)
-    if installed is not None:
+    if isinstance(installed, InstalledMegakernel):
         installed.prepare_resources(model_runner)
 
 
 def megakernel_dispatch(model) -> Callable | None:
     """The whole-step delegate, or None when the runner calls model.forward."""
     installed = installed_megakernel(model)
-    return None if installed is None else installed.dispatch
+    return getattr(installed, "dispatch", None)
 
 
 def megakernel_pool_layout(model) -> Any:
     installed = installed_megakernel(model)
-    return None if installed is None else installed.pool_layout
+    return getattr(installed, "pool_layout", None)
 
 
 def _gather_tp(obj: Any, group: Any = None) -> list[Any]:
@@ -466,7 +466,7 @@ def install_megakernel(model_runner: ModelRunner) -> None:
 
 def _platform_build(
     model_runner: ModelRunner, selection: MegakernelSelection
-) -> MegakernelBuild[_PlatformMegakernel]:
+) -> MegakernelBuild[PlatformMegakernel]:
     from sglang.srt.platforms import current_platform
 
     model = model_runner.model
@@ -504,7 +504,7 @@ def _platform_build(
                     "a custom megakernel pool layout cannot share pools with a speculative draft"
                 )
             current_platform.activate_megakernel_pool_layout(layout)
-        return _PlatformMegakernel(
+        return PlatformMegakernel(
             built=built,
             binding=context.binding,
             pool_layout=layout,

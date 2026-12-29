@@ -84,8 +84,8 @@ def accept_sampling_triton(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
@@ -95,6 +95,9 @@ def accept_sampling_triton(
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pre-normalized rows can omit the sampling metadata and draft input."""
+    if target_probs is None and sampling_info is None:
+        raise ValueError("sampling_info is required to normalize target logits")
     return _dispatch_accept_sampling(
         gather_bonus=gather_two_level_bonus_triton,
         candidates=candidates,
@@ -208,8 +211,8 @@ def _accept_sampling_core(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo | _RequestSlice,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | _RequestSlice | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -238,7 +241,7 @@ def _accept_sampling_core(
         uniform_width=uniform_width,
         device=device,
     )
-    plain = not sampling_info.facts.truncates
+    plain = target_probs is None and not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
         and target_probs is None
@@ -314,32 +317,6 @@ def _accept_sampling_core(
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
             )
-    return accept_sampling_from_probs(
-        candidates=candidates,
-        target_probs=target_probs,
-        draft_probs=draft_probs,
-        verify_num_draft_tokens=verify_num_draft_tokens,
-        cutoff_verify_lens=cutoff_verify_lens,
-        block_verification=block_verification,
-        uniform_samples=uniform_samples,
-        uniform_samples_final=uniform_samples_final,
-    )
-
-
-def accept_sampling_from_probs(
-    *,
-    candidates: torch.Tensor,
-    target_probs: torch.Tensor,
-    draft_probs: torch.Tensor,
-    verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
-    uniform_samples: torch.Tensor,
-    uniform_samples_final: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Verify a local batch whose target distribution is already normalized."""
-    bs = candidates.shape[0]
-    device = candidates.device
     (
         retrieve_index,
         retrieve_next_token,
@@ -387,8 +364,8 @@ def _dispatch_accept_sampling(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    draft_input: DFlashDraftInputV2,
+    sampling_info: SamplingBatchInfo | None,
+    draft_input: DFlashDraftInputV2 | None,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
@@ -437,7 +414,7 @@ def _dispatch_accept_sampling(
 
 
 def _accept_sampling_local(
-    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice, **kwargs
+    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice | None, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         sampling_info=sampling_info, **kwargs
@@ -563,10 +540,7 @@ def draw_shared_uniform_samples(
     uniform_samples_final = coins[bs * gamma :]
     uniform_samples.uniform_()
     uniform_samples_final.uniform_()
-    # Both cyclic and contiguous owners assign row zero to rank zero.
-    # Still advance all RNGs above when only rank zero uses the samples.
-    if bs > 1:
-        group.broadcast(coins, src=0)
+    group.broadcast(coins, src=0)
     return uniform_samples, uniform_samples_final
 
 
