@@ -29,8 +29,12 @@ class MegakernelSelection(msgspec.Struct, frozen=True):
     model_forward: bool = False
 
 
-def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection | None:
-    return getattr(server_args, "_oot_megakernel_selection", None)
+def get_oot_megakernel_selection(
+    server_args: ServerArgs | None,
+) -> MegakernelSelection | None:
+    if server_args is None:
+        return None
+    return vars(server_args).get("_oot_megakernel_selection")
 
 
 def select_oot_megakernel(server_args: ServerArgs) -> None:

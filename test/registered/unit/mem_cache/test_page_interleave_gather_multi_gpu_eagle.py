@@ -106,6 +106,7 @@ def _mtp_make_draft_pool(target, allocator, kind, start_layer):
     # Skip model loading while using the production pool dispatch and sharing
     # the target allocator. A replicated draft pool must fail this test.
     kvc = KVCacheConfigurator.__new__(KVCacheConfigurator)
+    kvc.model = None
     kvc.device = target.device
     kvc.is_draft_worker = True
     kvc.token_to_kv_pool = None
